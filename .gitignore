@@ -1,0 +1,6 @@
+# エージェントの設定
+.claude/
+.codex/
+.cursor/
+.opencode/
+target/

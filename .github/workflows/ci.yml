@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+
+# リポジトリの内容を読むだけで足りる。
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    # ubuntu-slim のイメージには rustup が含まれず、CPU 1 個でジョブの上限が 15 分のため、
+    # ワークスペースのビルドには ubuntu-24.04 を使う。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # fuzz はワークスペースから外しているため、上の 2 つの対象にならない。
+      - name: Check fuzz formatting
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
+      - name: Run Clippy on fuzz
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
+
+  test:
+    # 統合テストは Docker Engine API で PostgreSQL のコンテナーを起動する。ubuntu-slim は
+    # 特権のないコンテナーの中で動き Docker-in-Docker に対応しないため、ubuntu-24.04 を使う。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # 1 つのバージョンの失敗で、ほかのバージョンの結果を失わない。
+      fail-fast: false
+      matrix:
+        postgres-version: [19, 18, 17, 16]
+    env:
+      POSTGRES_VERSION: ${{ matrix.postgres-version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run tests
+        run: cargo test --locked --workspace
