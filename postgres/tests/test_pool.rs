@@ -1597,3 +1597,206 @@ async fn test_lifo_shrinks_unused_idle_connections() {
     assert!(shrunk, "使われないアイドル接続が縮退しませんでした");
     pool.close().await.expect("プールの停止に失敗しました");
 }
+
+mod fast_acquire_path {
+    use super::*;
+    use shiguredo_postgres::pool::{Pool, PooledConnection};
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use tokio::time::Instant;
+
+    /// 末尾に寿命切れの接続が残る状態まで進めたプールと、2 本のバックエンド ID を返す。
+    ///
+    /// 1 本目を作成して 400ms 待ってから 2 本目を作成し、1 本目の作成から
+    /// 2.45 秒の時点で 2 本目、1 本目の順に返却する。返却時点では 2 本とも
+    /// 寿命内で、LIFO の末尾 (最後に返却した 1 本目) は 3.05 秒の時点で寿命切れになる。
+    async fn prepare_lifetime_expired_tail(
+        options: &ConnectOptions,
+        config: PoolConfig,
+    ) -> (Pool, u32, u32) {
+        let pool = helpers::start_pool(options, config).await;
+        let first = pool.acquire().await.expect("1 本目の取得に失敗しました");
+        let first_pid = first.backend_process_id();
+        // 1 本目の作成時刻は取得の復帰より前なので、ここを起点にすると
+        // 1 本目の年齢は経過時間以上になる。
+        let started = Instant::now();
+        // 2 本目の作成を 1 本目から 400ms 遅らせる。
+        tokio::time::sleep_until(started + Duration::from_millis(400)).await;
+        let second = pool.acquire().await.expect("2 本目の取得に失敗しました");
+        let second_pid = second.backend_process_id();
+        assert_ne!(
+            first_pid, second_pid,
+            "別々に取得した接続が同じバックエンドでした"
+        );
+        // 返却時点でどちらも寿命内になるよう、1 本目の作成から 2.45 秒まで待つ。
+        tokio::time::sleep_until(started + Duration::from_millis(2450)).await;
+        // LIFO の末尾に寿命切れの 1 本目を残すため、2 本目を先に返す。
+        drop(second);
+        drop(first);
+        // 1 本目の作成から 3.05 秒の時点にする。1 本目は寿命切れ、2 本目は寿命内である。
+        tokio::time::sleep_until(started + Duration::from_millis(3050)).await;
+        (pool, first_pid, second_pid)
+    }
+
+    /// マネージャタスクを poll せずに、取得を 1 回の poll で完了させる。
+    ///
+    /// 通常経路の `request_connection` による応答待ちが入ると `Pending` になるため、
+    /// 同じタスクから 1 回 poll するだけで同期的に完了したことを判別できる。
+    async fn acquire_in_one_poll(pool: &Pool) -> PooledConnection {
+        let mut acquiring = Box::pin(pool.acquire());
+        poll_fn(|cx| match acquiring.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => panic!("同期的に完了するはずの取得が Pending になりました"),
+        })
+        .await
+        .expect("同期経路の取得に失敗しました")
+    }
+
+    /// 末尾の寿命切れの接続を捨てて、次の健全な接続を同期的に返すことを確認する。
+    #[tokio::test]
+    async fn test_expired_tail_is_skipped_synchronously() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let (pool, first_pid, second_pid) = prepare_lifetime_expired_tail(
+            &options,
+            PoolConfig {
+                max_size: 2,
+                min_idle: 0,
+                max_lifetime: Duration::from_secs(3),
+                health_check_interval: Duration::from_secs(10),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let lease = acquire_in_one_poll(&pool).await;
+        assert_eq!(
+            lease.backend_process_id(),
+            second_pid,
+            "寿命切れの接続を飛ばして健全な接続を貸し出していません"
+        );
+        assert_ne!(
+            lease.backend_process_id(),
+            first_pid,
+            "寿命切れの接続が貸し出されました"
+        );
+        drop(lease);
+
+        // 破棄依頼は取得要求より前に送っているため、統計では処理済みになっている。
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.lifetime_expired, 1,
+            "寿命切れで破棄した接続の集計が一致しません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 同期経路を無効にしても、通常経路のループが寿命切れの接続を捨てて次を返すことを確認する。
+    #[tokio::test]
+    async fn test_fast_acquire_loop_discards_expired_connection() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let (pool, first_pid, second_pid) = prepare_lifetime_expired_tail(
+            &options,
+            PoolConfig {
+                max_size: 2,
+                min_idle: 0,
+                max_lifetime: Duration::from_secs(3),
+                health_check_interval: Duration::from_secs(10),
+                ..Default::default()
+            }
+            // 何もしない貸出フックを設定し、同期経路を使わせない。
+            .with_on_acquire(|_conn| Box::pin(async { Ok(()) })),
+        )
+        .await;
+
+        let lease = acquire_in_one_poll(&pool).await;
+        assert_eq!(
+            lease.backend_process_id(),
+            second_pid,
+            "ループが寿命切れの接続を飛ばして健全な接続を貸し出していません"
+        );
+        assert_ne!(
+            lease.backend_process_id(),
+            first_pid,
+            "寿命切れの接続が貸し出されました"
+        );
+        drop(lease);
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.lifetime_expired, 1,
+            "寿命切れで破棄した接続の集計が一致しません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// タイムアウト 0 では待機せず、同期的に完了できる取得だけが成功することを確認する。
+    #[tokio::test]
+    async fn test_zero_timeout_only_completes_synchronously() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // 接続がない状態では、接続の確立を待たずにタイムアウトする。
+        let result = pool.acquire_with_timeout(Duration::ZERO).await;
+        assert!(
+            result.is_err(),
+            "接続がないのにタイムアウト 0 の取得が成功しました"
+        );
+
+        // アイドル接続がある状態では、タイムアウト 0 でも同期的に取得できる。
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        drop(lease);
+        let lease = pool
+            .acquire_with_timeout(Duration::ZERO)
+            .await
+            .expect("アイドル接続があるのにタイムアウト 0 の取得に失敗しました");
+        drop(lease);
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 高速経路の取得でも貸出数と取得時間の合計が加算されることを確認する。
+    #[tokio::test]
+    async fn test_fast_acquire_records_stats() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // 最初の取得は接続を確立するため、マネージャを介する。
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        drop(lease);
+        let before = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(before.acquired_total, 1, "貸出数の合計が一致しません");
+        assert!(
+            before.acquire_duration_total > Duration::ZERO,
+            "取得時間の合計が記録されていません"
+        );
+
+        // アイドル接続があるため、マネージャを poll しなくても高速経路で完了する。
+        let lease = acquire_in_one_poll(&pool).await;
+        let after = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            after.acquired_total, 2,
+            "高速経路の貸出が貸出数の合計に加算されていません"
+        );
+        assert!(
+            after.acquire_duration_total >= before.acquire_duration_total,
+            "高速経路の取得時間が合計から減りました"
+        );
+        drop(lease);
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+}
