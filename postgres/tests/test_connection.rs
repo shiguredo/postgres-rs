@@ -49,7 +49,12 @@ fn pop_client_message(conn: &mut Connection) -> (u8, Vec<u8>) {
 
 /// 認証済みの接続を作成する。
 fn connect_authenticated() -> Connection {
-    let mut conn = Connection::connect(options()).expect("接続の作成に成功しました");
+    connect_authenticated_with(options())
+}
+
+/// 指定した接続設定で認証済みの接続を作成する。
+fn connect_authenticated_with(options: ConnectOptions) -> Connection {
+    let mut conn = Connection::connect(options).expect("接続の作成に成功しました");
     assert_eq!(
         conn.request_authentication_start()
             .expect("認証開始に成功しました"),
@@ -116,6 +121,23 @@ fn test_connect_options_validation() {
         Connection::connect(bad),
         Err(Error::InterfaceError { .. })
     ));
+
+    // NOTICE と非同期通知のキューの上限 0 はエラー。
+    for bad in [
+        ConnectOptions {
+            max_notice_queue: 0,
+            ..options()
+        },
+        ConnectOptions {
+            max_notification_queue: 0,
+            ..options()
+        },
+    ] {
+        assert!(matches!(
+            Connection::connect(bad),
+            Err(Error::InterfaceError { .. })
+        ));
+    }
 
     // 予約済みの起動パラメーターは、サーバーへ接続する前に拒否する。
     let bad = ConnectOptions {
@@ -872,6 +894,36 @@ fn test_authentication_notice_is_queued() {
         notice.message, "startup notice",
         "NOTICE のメッセージが一致しません"
     );
+}
+
+#[test]
+fn test_notice_queue_is_bounded() {
+    // 上限を超えた NOTICE は古いものから捨て、メモリを無制限に増やさない。
+    let mut bounded = options();
+    bounded.max_notice_queue = 2;
+    let mut conn = connect_authenticated_with(bounded);
+
+    conn.send_query("SELECT 1").expect("クエリを送信できる");
+    let mut server_data = Vec::new();
+    for message in ["first", "second", "third"] {
+        server_data.extend_from_slice(&notice_response("01000", message));
+    }
+    server_data.extend_from_slice(&command_complete("SELECT 1"));
+    server_data.extend_from_slice(&ready_for_query(transaction_status::IDLE));
+    conn.feed_bytes(&server_data)
+        .expect("クエリの応答を供給できる");
+    conn.read_query_result(false)
+        .expect("クエリの結果を読み込める");
+
+    assert_eq!(
+        conn.pop_notice().expect("NOTICE を取得できる").message,
+        "second"
+    );
+    assert_eq!(
+        conn.pop_notice().expect("NOTICE を取得できる").message,
+        "third"
+    );
+    assert!(conn.pop_notice().is_none());
 }
 
 #[test]

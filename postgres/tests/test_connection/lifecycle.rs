@@ -383,3 +383,76 @@ fn ready_sequence_is_shared_by_no_row_queries_batches_and_copy() {
     );
     assert_eq!(conn.ready_sequence(), before + 4);
 }
+
+#[test]
+fn copy_in_error_is_drained_before_the_next_query() {
+    let mut conn = connect_authenticated();
+
+    // 存在しないテーブルへの COPY は、サーバーが ErrorResponse と
+    // ReadyForQuery を返して終了する。
+    conn.send_copy_in("COPY missing FROM STDIN")
+        .expect("COPY を送信できる");
+    conn.feed_bytes(&error_response("42P01", "relation does not exist"))
+        .expect("COPY のエラー応答を供給できる");
+    assert!(
+        conn.read_copy_in_response().is_err(),
+        "COPY の開始はエラーになる"
+    );
+    assert!(
+        conn.is_busy(),
+        "同期応答を読み飛ばすまで接続は再利用できない"
+    );
+
+    // ReadyForQuery を供給してから次のクエリを送ると、
+    // 読み飛ばしが先に行われ、応答が 1 サイクルずれない。
+    conn.feed_bytes(&ready_for_query(transaction_status::IDLE))
+        .expect("COPY の同期応答を供給できる");
+    conn.send_query("SELECT 1")
+        .expect("エラー後のクエリを送信できる");
+    conn.feed_bytes(
+        &[
+            row_description(&[("one", oid::INT4)]),
+            data_row(&[Some(b"1")]),
+            command_complete("SELECT 1"),
+            ready_for_query(transaction_status::IDLE),
+        ]
+        .concat(),
+    )
+    .expect("クエリの応答を供給できる");
+    assert_eq!(
+        conn.read_query_result(false)
+            .expect("エラー後のクエリを実行できる"),
+        1
+    );
+    let result = conn.result().expect("結果セットを取得できる");
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0], Value::Int4(1));
+}
+
+#[test]
+fn new_query_is_rejected_while_copy_in_is_active() {
+    let mut conn = connect_authenticated();
+    conn.send_copy_in("COPY t FROM STDIN")
+        .expect("COPY を送信できる");
+    while conn.pop_send_queue().is_some() {}
+    conn.feed_bytes(&build_message(backend::COPY_IN_RESPONSE, &[0, 0, 1, 0, 0]))
+        .expect("COPY の開始応答を供給できる");
+    conn.read_copy_in_response()
+        .expect("COPY の開始応答を読める");
+
+    assert!(
+        matches!(
+            conn.send_query("SELECT 1"),
+            Err(Error::InterfaceError { .. })
+        ),
+        "COPY 中のクエリ送信は拒否される"
+    );
+    assert!(
+        matches!(
+            conn.send_prepare("SELECT 1"),
+            Err(Error::InterfaceError { .. })
+        ),
+        "COPY 中の準備は拒否される"
+    );
+    assert!(conn.is_busy());
+}

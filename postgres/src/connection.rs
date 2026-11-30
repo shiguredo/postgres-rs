@@ -33,6 +33,12 @@ pub const DEFAULT_PORT: u16 = 5432;
 /// 現実的な利用ではこのサイズで十分。
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+/// 保持する ParameterStatus の上限。
+///
+/// サーバーは任意の名前の ParameterStatus を送れるため、無制限に保持しない。
+/// 起動時の既知のパラメーター数より十分に大きい値を上限にする。
+const MAX_SERVER_PARAMETERS: usize = 256;
+
 /// 接続オプション。
 #[derive(Clone)]
 pub struct ConnectOptions {
@@ -125,6 +131,14 @@ pub struct ConnectOptions {
     ///
     /// `0` の場合はキャッシュを使わず、無名ステートメントで実行する。
     pub statement_cache_capacity: usize,
+    /// 受信した NOTICE を保持するキューの上限。
+    ///
+    /// 上限を超えた場合は最も古い NOTICE を捨てる。
+    pub max_notice_queue: usize,
+    /// 受信した非同期通知を保持するキューの上限。
+    ///
+    /// 上限を超えた場合は最も古い通知を捨てる。
+    pub max_notification_queue: usize,
 }
 
 impl std::fmt::Debug for ConnectOptions {
@@ -145,6 +159,8 @@ impl std::fmt::Debug for ConnectOptions {
             .field("tcp_user_timeout", &self.tcp_user_timeout)
             .field("max_message_size", &self.max_message_size)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("max_notice_queue", &self.max_notice_queue)
+            .field("max_notification_queue", &self.max_notification_queue)
             .field("runtime_param_count", &self.runtime_params.len())
             .finish_non_exhaustive()
     }
@@ -178,6 +194,8 @@ impl Default for ConnectOptions {
             runtime_params: Vec::new(),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             statement_cache_capacity: 128,
+            max_notice_queue: 1024,
+            max_notification_queue: 4096,
         }
     }
 }
@@ -185,10 +203,15 @@ impl Default for ConnectOptions {
 impl ConnectOptions {
     /// DNS やネットワークを経由しない開発接続かどうか。
     fn is_local_endpoint(&self) -> bool {
+        // `[::1]` のようなブラケット付きの IPv6 アドレスもローカルとして扱う。
+        let host = self
+            .host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&self.host);
         self.host.starts_with('/')
             || self.host.eq_ignore_ascii_case("localhost")
-            || self
-                .host
+            || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     }
@@ -1089,7 +1112,6 @@ pub struct Connection {
     needs_tls_upgrade: bool,
     tls_requested: bool,
     result: Option<QueryResult>,
-    affected_rows: i64,
     closed: bool,
     /// 受信した非同期通知のキュー。
     notifications: VecDeque<Notification>,
@@ -1101,6 +1123,12 @@ pub struct Connection {
     copy_phase: CopyPhase,
     /// COPY の開始要求を送信して応答を待っている状態かどうか。
     copy_pending: bool,
+    /// COPY のサーバーエラーを読み、同期応答の読み飛ばしを待っている状態かどうか。
+    ///
+    /// COPY のサーバーエラーでは ErrorResponse の後に ReadyForQuery が届く。
+    /// 読み飛ばしを終えるまで新しい要求を送ると、残った ReadyForQuery を
+    /// 新しい要求の完了として誤って解釈するため、接続を busy として扱う。
+    copy_error_pending: bool,
     /// 準備中のステートメントの名前と SQL。
     pending_prepare: Option<(String, String)>,
     /// 接続の破棄後も、残っているハンドルと新しい接続を区別する識別子。
@@ -1183,6 +1211,14 @@ impl Connection {
         if options.max_message_size == 0 {
             return Err(Error::interface("max_message_size must be greater than 0"));
         }
+        if options.max_notice_queue == 0 {
+            return Err(Error::interface("max_notice_queue must be greater than 0"));
+        }
+        if options.max_notification_queue == 0 {
+            return Err(Error::interface(
+                "max_notification_queue must be greater than 0",
+            ));
+        }
         let one_year = Duration::from_secs(365 * 24 * 60 * 60);
         if options.connect_timeout.is_zero() || options.connect_timeout >= one_year {
             return Err(Error::interface(
@@ -1209,13 +1245,13 @@ impl Connection {
             needs_tls_upgrade: false,
             tls_requested: false,
             result: None,
-            affected_rows: 0,
             closed: false,
             notifications: VecDeque::new(),
             notices: VecDeque::new(),
             custom_decoders: HashMap::new(),
             copy_phase: CopyPhase::None,
             copy_pending: false,
+            copy_error_pending: false,
             pending_prepare: None,
             statement_owner: Arc::new(()),
             next_statement_id: 0,
@@ -1262,10 +1298,12 @@ impl Connection {
     /// 接続をそのまま再利用できない状態かどうか。
     ///
     /// アンバッファード結果の読み取り中、COPY の処理中、バッチの実行中、
-    /// プリペアドステートメントの準備または破棄中に true を返す。
+    /// プリペアドステートメントの準備または破棄中、COPY のサーバーエラー後の
+    /// 同期応答の読み飛ばし待ちに true を返す。
     pub fn is_busy(&self) -> bool {
         self.copy_phase != CopyPhase::None
             || self.copy_pending
+            || self.copy_error_pending
             || self.batch_count != 0
             || self.pending_prepare.is_some()
             || self.pending_deallocation.is_some()
@@ -1294,6 +1332,7 @@ impl Connection {
         self.packet_stream.force_close();
         self.batch_count = 0;
         self.pending_batch = None;
+        self.copy_error_pending = false;
         self.result = None;
         self.closed = true;
     }
@@ -1467,6 +1506,22 @@ impl Connection {
             .map(String::as_str)
     }
 
+    /// 非同期通知をキューに積む。上限を超えた場合は最も古い通知を捨てる。
+    fn push_notification(&mut self, notification: Notification) {
+        if self.notifications.len() >= self.options.max_notification_queue {
+            self.notifications.pop_front();
+        }
+        self.notifications.push_back(notification);
+    }
+
+    /// NOTICE をキューに積む。上限を超えた場合は最も古い NOTICE を捨てる。
+    fn push_notice(&mut self, notice: NoticeResponse) {
+        if self.notices.len() >= self.options.max_notice_queue {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(notice);
+    }
+
     /// 受信した非同期通知を一つ取り出す。
     ///
     /// 通知はクエリ実行中の任意のタイミングで受信されるため、
@@ -1509,6 +1564,7 @@ impl Connection {
     /// (読み残しの回収中の場合)。
     pub fn send_query(&mut self, sql: &str) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -1559,6 +1615,7 @@ impl Connection {
         parameters: &[crate::converters::Value],
     ) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -1605,6 +1662,7 @@ impl Connection {
     /// 型 OID を指定すると、サーバーはその型でパラメーターを解釈する。
     pub fn send_prepare_typed(&mut self, sql: &str, parameter_oids: &[u32]) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -1712,6 +1770,7 @@ impl Connection {
             )));
         }
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         tracing::debug!(
             statement_name = %statement.name,
             parameter_count = parameters.len(),
@@ -1823,6 +1882,7 @@ impl Connection {
         statements: &[(String, Vec<crate::converters::Value>)],
     ) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -2150,12 +2210,6 @@ impl Connection {
         row
     }
 
-    /// 結果セットを設定する。
-    pub fn set_result(&mut self, result: QueryResult) {
-        self.transaction_status = result.transaction_status.unwrap_or(self.transaction_status);
-        self.result = Some(result);
-    }
-
     /// 前回の結果セットの読み残しを読み飛ばす。
     ///
     /// 新しいクエリを実行する前に呼び出す。
@@ -2173,6 +2227,12 @@ impl Connection {
             return Err(Error::interface(
                 "Prepared statement deallocation is pending",
             ));
+        }
+        // COPY のサーバーエラーでは、ErrorResponse の後に ReadyForQuery が届く。
+        // 先に読み飛ばしておかないと、次の要求が残った ReadyForQuery を
+        // 自分の完了として消費し、応答が 1 サイクルずれる。
+        if self.copy_error_pending {
+            self.drain_until_ready(false)?;
         }
         if let Some(mut result) = self.result.take() {
             let finish = (|| {
@@ -2197,6 +2257,20 @@ impl Connection {
                 self.keep_result(result);
                 return finish;
             }
+        }
+        Ok(())
+    }
+
+    /// 新しい要求を送れる状態か確認する。
+    ///
+    /// アンバッファードの行読み取り中、COPY 中、バッチの同期待ち、
+    /// プリペアドステートメントの準備・破棄中は、応答が残っているため
+    /// 新しい要求を送ってはならない。
+    fn ensure_not_busy(&self) -> Result<()> {
+        if self.is_busy() {
+            return Err(Error::interface(
+                "Connection is busy; finish the previous operation first",
+            ));
         }
         Ok(())
     }
@@ -2261,6 +2335,7 @@ impl Connection {
         self.pending_batch_rows = None;
         self.copy_phase = CopyPhase::None;
         self.copy_pending = false;
+        self.copy_error_pending = false;
         self.pending_deallocation = None;
         Ok(std::mem::take(&mut self.cancellation_error_seen))
     }
@@ -2275,7 +2350,7 @@ impl Connection {
                     payload = %notification.payload,
                     "Notification received"
                 );
-                self.notifications.push_back(Notification {
+                self.push_notification(Notification {
                     process_id: notification.process_id,
                     channel: notification.channel,
                     payload: notification.payload,
@@ -2289,7 +2364,7 @@ impl Connection {
                     message = %notice.message,
                     "Notice received"
                 );
-                self.notices.push_back(notice);
+                self.push_notice(notice);
             }
             backend::PARAMETER_STATUS => {
                 let status = ParameterStatus::parse(&packet)?;
@@ -2299,7 +2374,12 @@ impl Connection {
                     self.force_close();
                     return Err(error);
                 }
-                self.server_parameters.insert(status.name, status.value);
+                // 同じ名前の更新は上書きし、新しい名前は上限まで保持する。
+                if self.server_parameters.len() < MAX_SERVER_PARAMETERS
+                    || self.server_parameters.contains_key(&status.name)
+                {
+                    self.server_parameters.insert(status.name, status.value);
+                }
             }
             _ => {
                 return Err(Error::internal(format!(
@@ -2324,6 +2404,7 @@ impl Connection {
     /// サーバーの応答は `read_copy_in_response` で受け取る。
     pub fn send_copy_in(&mut self, sql: &str) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -2352,6 +2433,11 @@ impl Connection {
                 }
                 backend::ERROR_RESPONSE => {
                     let response = ErrorResponse::parse(&packet)?;
+                    // COPY はサーバー側で終了している。ReadyForQuery を読み飛ばすまで
+                    // 接続を再利用しないため、エラー待ちの状態を記録する。
+                    self.copy_phase = CopyPhase::None;
+                    self.copy_pending = false;
+                    self.copy_error_pending = true;
                     return Err(crate::error::from_error_response(&response));
                 }
                 backend::NOTIFICATION_RESPONSE
@@ -2425,6 +2511,7 @@ impl Connection {
     pub fn finish_copy_in(&mut self) -> Result<i64> {
         self.copy_phase = CopyPhase::None;
         self.copy_pending = false;
+        self.copy_error_pending = false;
         self.read_query_result(false)
     }
 
@@ -2434,6 +2521,7 @@ impl Connection {
     /// サーバーの応答は `read_copy_out_response` で受け取る。
     pub fn send_copy_out(&mut self, sql: &str) -> Result<()> {
         self.finish_previous_result()?;
+        self.ensure_not_busy()?;
         if self.closed {
             return Err(Error::interface("Connection is closed"));
         }
@@ -2462,6 +2550,11 @@ impl Connection {
                 }
                 backend::ERROR_RESPONSE => {
                     let response = ErrorResponse::parse(&packet)?;
+                    // COPY はサーバー側で終了している。ReadyForQuery を読み飛ばすまで
+                    // 接続を再利用しないため、エラー待ちの状態を記録する。
+                    self.copy_phase = CopyPhase::None;
+                    self.copy_pending = false;
+                    self.copy_error_pending = true;
                     return Err(crate::error::from_error_response(&response));
                 }
                 backend::NOTIFICATION_RESPONSE
@@ -2502,6 +2595,11 @@ impl Connection {
                 }
                 backend::ERROR_RESPONSE => {
                     let response = ErrorResponse::parse(&packet)?;
+                    // COPY はサーバー側で終了している。ReadyForQuery を読み飛ばすまで
+                    // 接続を再利用しないため、エラー待ちの状態を記録する。
+                    self.copy_phase = CopyPhase::None;
+                    self.copy_pending = false;
+                    self.copy_error_pending = true;
                     return Err(crate::error::from_error_response(&response));
                 }
                 backend::NOTIFICATION_RESPONSE
@@ -2527,12 +2625,8 @@ impl Connection {
     pub fn finish_copy_out(&mut self) -> Result<i64> {
         self.copy_phase = CopyPhase::None;
         self.copy_pending = false;
+        self.copy_error_pending = false;
         self.read_query_result(false)
-    }
-
-    /// 影響を受けた行数を取得する。
-    pub fn affected_rows(&self) -> i64 {
-        self.affected_rows
     }
 
     /// 現在の結果セットを取得する。

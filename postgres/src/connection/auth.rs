@@ -180,7 +180,7 @@ impl Connection {
             backend::NOTICE_RESPONSE => {
                 // サーバーのペイロードをログに出さず、利用者が明示的に取得できるようにする。
                 let notice = crate::protocol::NoticeResponse::parse(&packet)?;
-                self.notices.push_back(notice);
+                self.push_notice(notice);
                 Ok(AuthState::NeedRead)
             }
             backend::ERROR_RESPONSE => {
