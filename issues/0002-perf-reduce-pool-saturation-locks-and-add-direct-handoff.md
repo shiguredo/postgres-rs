@@ -1,7 +1,7 @@
 # プール飽和時のロック回数削減と待機者への直接受け渡しを導入する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -47,3 +47,9 @@
 - `PoolStat::capacity_wait_total` と `capacity_wait_duration_total` の意味が変わらないこと (既存テスト)
 - `Pool::close_with_timeout`・`Pool::reset`・キャンセル競合を含む全テストが通ること
 - ベンチマークは追加しない。criterion と benches が無く、測定基盤の新設は本 issue の範囲外とする
+
+## 解決方法
+
+- 待機者キューを `IdleState` の保護下へ移し、`PooledConnection::try_fast_release` が健全な接続を先頭の生きた待機者へ直接渡す Direct Handoff を実装した。`dispatching` が 0 でない間はマネージャ経由へフォールバックする
+- 枠待ちの計測値を `PoolInner` のアトミックへ移し、`PoolManager::handle_acquire` の待機者追加とアイドル接続の確認を同一ロック区間へまとめ、`PoolManager::maybe_replenish` のロック取得を 1 回にした
+- 送信直前に待機者がキャンセルされる分岐は、実行経路上に `await` もフックもなく決定的に再現できない。接続の所有権が `SendError` から `PooledConnection::drop` へ移り、既存の返却経路で会計が戻ることをコードで確認し、決定的テストは行わない
