@@ -26,11 +26,12 @@
 
 - 0001 を先に実装する。0001 が導入する `IdleState::dispatching` (マネージャがキューから取り出して処理中の待機者数) は本 issue でも維持し、キュー移動後も高速経路の可否判定を `waiting == 0 && dispatching == 0` で行う
 - 待機者キューを `IdleState` の保護下へ移す。`VecDeque<Waiter>`、`waiting`、`dispatching` を同じロックで保護し、待機者の追加・取り出し・キャンセル除去を 1 箇所にまとめる
-- `PooledConnection::try_fast_release` が健全な接続 (フック・後始末が不要かつ `RecyclingMethod::Fast`) を返却するとき、ロック下で先頭の生きた待機者を取り出し、貸出の準備 (`active` と `lease_count` の加算) まで行う。`oneshot::Sender::send` はロックを解放してから実行する
+- `PooledConnection::try_fast_release` が健全な接続 (フック・後始末が不要かつ `RecyclingMethod::Fast`) を返却するとき、同一の `lock_idle` 取得の中で `dispatching == 0` を確認し、そのまま先頭の生きた待機者を取り出して貸出を移転し、`PooledConnection` を組み立てる。確認と取り出しを別のロック取得に分けると、その間のマネージャのディスパッチによって FIFO が崩れ得るためである。待機者の取り出しと貸出の移転を同一のロック区間で行うため、接続を持たない待機者がキュー外に出る区間はなく、`dispatching` は加算しない。移転では送り手の `active` と `lease_count` の減算と受け手の加算を相殺し、カウンタを増減しない。移転した `PooledConnection` は `release()` を呼ばない。`oneshot::Sender::send` はロックを解放してから実行する
+- `dispatching > 0` の間は Direct Handoff を行わず、現行どおりマネージャ経由の `PoolRequest::Release` にフォールバックする。先頭待機者がマネージャのディスパッチ中にキューから消えている間に 2 番目の待機者へ渡すと、先頭のディスパッチが失敗して再キューイングされたときに FIFO が崩れるためである。Direct Handoff の可否判定は `IdleState` のメソッドに切り出し、単体テストから直接呼べる形にする
 - ロック保持中に `PooledConnection` を drop しない。送信に失敗した場合はロック解放後にその `PooledConnection` を drop し、既存の返却経路 (高速返却またはマネージャ経由) に委ねる。`std::sync::Mutex` は再入不可で、`PooledConnection` の `Drop` は `try_fast_release` 経由で `lock_idle` を再取得するためである
 - 送信に失敗し、かつ次の生きた待機者もいない場合は、アイドルキューへの返却または停止時の破棄を行う。接続数会計 (`total <= max_size`) と `Pool::close_with_timeout` の物理クローズ保証は現行どおり崩さない
 - 枠待ちの計測値を `PoolInner` のアトミック (`AtomicU64`) へ移し、マネージャと高速経路のどちらが待機者を消費しても `record_capacity_wait` と同じ規則で記録できるようにする。`PoolStat` の公開項目と意味は変えない
-- `PoolManager::handle_acquire` が新しい待機者をキューへ入れるときは、`IdleState` のロックを 1 回取り、待機者の追加とアイドル接続の確認を同一区間で行う。アイドル接続があれば待機者を取り出してロック解放後にディスパッチする。現行の `PoolManager::push_waiting_back` の直後にある 2 回目の `PoolManager::try_serve_waiters` は、この同一ロック区間の確認に置き換える
+- `PoolManager::handle_acquire` が新しい待機者をキューへ入れるときは、`IdleState` のロックを 1 回取り、待機者の追加とアイドル接続の確認を同一区間で行う。アイドル接続があれば待機者を取り出して `dispatching` を加算し、ロック解放後にディスパッチする。ディスパッチの確定・再キューイングのいずれでも `dispatching` を減算する。現行の `PoolManager::push_waiting_back` の直後にある 2 回目の `PoolManager::try_serve_waiters` は、この同一ロック区間の確認に置き換える
 - `PoolManager::maybe_replenish` のループではロックを 1 回だけ取る
 - 待機者キューを移動しても、`PoolManager::handle_acquire`・`PoolManager::try_dispatch`・`PoolManager::offer` の責務と `Pool::close_with_timeout` の待機条件は変えない
 
@@ -40,6 +41,9 @@
 - 送信直前に待機者がキャンセルされた場合でも接続が失われず、`total <= max_size` と `lease_count` の会計が保たれること
 - 飽和時の取得 1 回で `PoolManager::try_serve_waiters` が 1 回だけ呼ばれ、`PoolManager::maybe_replenish` がループ内でロックを取り直さないこと
 - 待機者のキュー投入とアイドル接続の確認が同一のロック区間で行われ、高速返却と取得要求が競合しても返却された接続が待機者から取り残されないこと
+- Direct Handoff の可否判定を `IdleState` のメソッドとして単体テストで検証し、`dispatching = 1` のときは待機者を取り出さず `None` を返すこと。待機者 2 人の FIFO は `postgres/tests/test_pool.rs` の決定的な統合テストで検証すること
+- Direct Handoff の前後で `PoolStat::active` が変化せず、`Pool::close_with_timeout` が移転した接続の返却を正しく待つこと
+- Direct Handoff の直後に `Pool::try_fast_acquire` と `PooledConnection::try_fast_release` が再び高速経路を使えること (`dispatching` が残留しないこと)
 - `PoolStat::capacity_wait_total` と `capacity_wait_duration_total` の意味が変わらないこと (既存テスト)
 - `Pool::close_with_timeout`・`Pool::reset`・キャンセル競合を含む全テストが通ること
 - ベンチマークは追加しない。criterion と benches が無く、測定基盤の新設は本 issue の範囲外とする
