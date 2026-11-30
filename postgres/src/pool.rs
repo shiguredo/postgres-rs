@@ -289,8 +289,17 @@ struct IdleState {
     connections: VecDeque<ManagedConnection>,
     /// マネージャの待機キューにいる取得要求の数。
     ///
-    /// 高速経路は待機者を追い越さないため、この値が 0 のときだけ使う。
+    /// 高速経路は待機者を追い越さないため、この値と `dispatching` が
+    /// どちらも 0 のときだけ使う。
     waiting: usize,
+    /// マネージャが待機キューから取り出して処理中の取得要求の数。
+    ///
+    /// 取り出した待機者を、接続の受け渡し・新規接続の確立依頼・再キューイング・
+    /// 破棄のいずれかで処理し終えるまで数える。処理中は待機キューから待機者が
+    /// 見えないため、この値が 0 でない間も高速経路を止める必要がある。
+    /// ディスパッチはマネージャの同期処理の中だけで行われ、同時に 1 人までである。
+    /// 接続の確立を依頼した待機者は貸出枠を確保済みなので、追い越されない。
+    dispatching: usize,
 }
 
 impl IdleState {
@@ -298,7 +307,16 @@ impl IdleState {
         Self {
             connections,
             waiting: 0,
+            dispatching: 0,
         }
+    }
+
+    /// アイドル接続の高速経路を使ってよいかどうか。
+    ///
+    /// 待機キューに要求がある間と、マネージャが取り出した待機者を処理している間は、
+    /// 待機者を追い越すことになるため使わない。
+    fn can_use_fast_path(&self) -> bool {
+        self.waiting == 0 && self.dispatching == 0
     }
 }
 
@@ -898,17 +916,17 @@ impl Pool {
 
     /// アイドル接続をマネージャを介さずに取得する。
     ///
-    /// 待機者がいる場合、接続が寿命切れ・未同期・トランザクション中の場合、
-    /// フック後の検査に失敗した場合は `None` を返し、呼び出し側が
-    /// マネージャ経由の取得へフォールバックする。
+    /// 待機中の要求やマネージャが処理中の待機者がいる場合、接続が寿命切れ・未同期・
+    /// トランザクション中の場合、フック後の検査に失敗した場合は `None` を返し、
+    /// 呼び出し側がマネージャ経由の取得へフォールバックする。
     fn try_fast_acquire(&self) -> Option<PooledConnection> {
         if self.inner.closed.load(Ordering::Acquire) {
             return None;
         }
         let (conn, replenish) = {
             let mut idle = self.inner.shared.lock_idle();
-            // 待機者がいる場合は順番を守るため高速経路を使わない。
-            if idle.waiting > 0 {
+            // 待機中または処理中の待機者がいる場合は順番を守るため高速経路を使わない。
+            if !idle.can_use_fast_path() {
                 return None;
             }
             let conn = idle.connections.pop_front()?;
@@ -1156,9 +1174,9 @@ impl PooledConnection {
 
     /// フックもロールバックも不要な接続を、マネージャを介さずに返却する。
     ///
-    /// 待機者がいる場合、接続が未同期・トランザクション中・寿命切れの場合、
-    /// フックが設定されている場合は `false` を返し、マネージャ経由の返却へ
-    /// フォールバックする。
+    /// 待機中の要求やマネージャが処理中の待機者がいる場合、接続が未同期・
+    /// トランザクション中・寿命切れの場合、フックが設定されている場合は `false` を
+    /// 返し、マネージャ経由の返却へフォールバックする。
     fn try_fast_release(&mut self) -> bool {
         if self.discard_on_drop.is_some()
             || self.inner.closed.load(Ordering::Acquire)
@@ -1174,7 +1192,7 @@ impl PooledConnection {
         let mut idle = self.inner.shared.lock_idle();
         // close と reset は idle ロックの外で closed を立て、内側で世代を進める。
         // 判定はロック取得後に行い、停止・リセットとの競合を避ける。
-        if self.inner.closed.load(Ordering::Acquire) || idle.waiting > 0 {
+        if self.inner.closed.load(Ordering::Acquire) || !idle.can_use_fast_path() {
             drop(idle);
             self.conn = Some(conn);
             return false;
@@ -1465,10 +1483,32 @@ impl PoolManager {
         idle.waiting = self.waiting.len();
     }
 
+    /// 処理に失敗した待機者を待機キューの先頭へ戻し、ディスパッチの計数を戻す。
+    ///
+    /// `dispatching` の減算と `idle.waiting` の更新は同じロック取得で行う。
+    /// この関数は `PoolManager::pop_waiter` が取り出した待機者にだけ使う。
     fn push_waiting_front(&mut self, waiter: Waiter) {
         let mut idle = self.shared.lock_idle();
         self.waiting.push_front(waiter);
         idle.waiting = self.waiting.len();
+        debug_assert_eq!(
+            idle.dispatching, 1,
+            "dispatching must be 1 when a waiter is requeued"
+        );
+        idle.dispatching = idle.dispatching.saturating_sub(1);
+    }
+
+    /// 待機者へのディスパッチを終えたことを記録する。
+    ///
+    /// 接続の受け渡し・新規接続の確立依頼・破棄のいずれで終わった場合も、
+    /// `PoolManager::pop_waiter` で加算した計数をここで戻す。
+    fn finish_dispatch(&self) {
+        let mut idle = self.shared.lock_idle();
+        debug_assert_eq!(
+            idle.dispatching, 1,
+            "dispatching must be 1 when a dispatch finishes"
+        );
+        idle.dispatching = idle.dispatching.saturating_sub(1);
     }
 
     /// 現在の状態を取得する。
@@ -1566,6 +1606,7 @@ impl PoolManager {
                 self.finish_wait(&mut waiter, available_at);
                 // 受信側が既に破棄されている場合、接続は Drop 経由で返却される。
                 let _ = waiter.reply.send(Ok(lease));
+                self.finish_dispatch();
             } else {
                 self.push_waiting_front(waiter);
             }
@@ -1632,6 +1673,12 @@ impl PoolManager {
             let mut waiter = self.waiting.pop_front()?;
             idle.waiting = self.waiting.len();
             if !waiter.reply.is_closed() {
+                // 処理し終えるまで高速経路を止めるため、同じロック取得で計上する。
+                debug_assert_eq!(
+                    idle.dispatching, 0,
+                    "dispatching must be zero before a waiter is taken"
+                );
+                idle.dispatching += 1;
                 return Some(waiter);
             }
             drop(idle);
@@ -1663,6 +1710,7 @@ impl PoolManager {
                 self.push_waiting_front(waiter);
                 break;
             }
+            self.finish_dispatch();
         }
     }
 
@@ -2161,6 +2209,192 @@ async fn close_connection(mut conn: Box<Connection>, before_close: Option<Before
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 待機者のディスパッチ計数を検証するためのマネージャを作る。
+    ///
+    /// 接続は持たず、接続確立・後始末・破棄のタスクも空のままにする。
+    /// 戻り値の `Arc<PoolInner>` は、マネージャが持つ `Weak` を生かしておくために返す。
+    fn test_manager(config: PoolConfig) -> (PoolManager, Arc<PoolInner>) {
+        let shared = Arc::new(PoolShared {
+            idle: Mutex::new(IdleState::new(VecDeque::new())),
+            active: AtomicUsize::new(0),
+        });
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(PoolInner {
+            request_tx,
+            shared: Arc::clone(&shared),
+            config: config.clone(),
+            closed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            acquired_total: AtomicU64::new(0),
+            acquire_timeout_total: AtomicU64::new(0),
+            acquire_duration_total_nanos: AtomicU64::new(0),
+            lease_count: AtomicUsize::new(0),
+            lease_zero: Notify::new(),
+        });
+        let manager = PoolManager {
+            options: ConnectOptions::default(),
+            config,
+            inner: Arc::downgrade(&inner),
+            shared,
+            creating: 0,
+            replenishing: 0,
+            replenishment_paused: false,
+            cleaning: 0,
+            closing: 0,
+            created_total: 0,
+            closed_total: 0,
+            discarded: PoolDiscardStat::default(),
+            capacity_wait_total: 0,
+            capacity_wait_duration_total: Duration::ZERO,
+            lifetime_counter: 0,
+            generation: 0,
+            waiting: VecDeque::new(),
+            request_rx,
+            connectors: JoinSet::new(),
+            replenishers: JoinSet::new(),
+            cleanups: JoinSet::new(),
+            closers: JoinSet::new(),
+        };
+        (manager, inner)
+    }
+
+    /// 高速経路が待機者と処理中の待機者の両方を見て可否を決めることを確認する。
+    #[test]
+    fn test_fast_path_requires_no_waiting_or_dispatching_waiter() {
+        let mut idle = IdleState::new(VecDeque::new());
+        assert!(
+            idle.can_use_fast_path(),
+            "待機者がいないのに高速経路を使えません"
+        );
+
+        idle.waiting = 1;
+        assert!(
+            !idle.can_use_fast_path(),
+            "待機中の要求があるのに高速経路を使えました"
+        );
+        idle.waiting = 0;
+
+        idle.dispatching = 1;
+        assert!(
+            !idle.can_use_fast_path(),
+            "処理中の待機者がいるのに高速経路を使えました"
+        );
+        idle.dispatching = 0;
+    }
+
+    /// 待機者を取り出してから処理を終えるまで、高速経路が止まり続けることを確認する。
+    #[test]
+    fn test_dispatching_blocks_fast_path_until_waiter_is_requeued() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (mut manager, _inner) = test_manager(config);
+        // 貸出枠を使い切り、取り出した待機者への貸出が必ず失敗する状態にする。
+        manager.shared.active.store(1, Ordering::Release);
+
+        let (reply, reply_rx) = oneshot::channel();
+        let (_cancel_tx, canceled_at) = oneshot::channel();
+        manager.push_waiting_back(Waiter {
+            reply,
+            canceled_at,
+            queued_at: None,
+        });
+        {
+            let idle = manager.shared.lock_idle();
+            assert!(
+                !idle.can_use_fast_path(),
+                "待機者がいるのに高速経路を使えました"
+            );
+        }
+
+        let waiter = manager
+            .pop_waiter()
+            .expect("生きた待機者を取り出せませんでした");
+        {
+            let idle = manager.shared.lock_idle();
+            assert_eq!(idle.dispatching, 1, "処理中の待機者が計上されていません");
+            assert!(
+                !idle.can_use_fast_path(),
+                "処理中の待機者がいるのに高速経路を使えました"
+            );
+        }
+
+        let waiter = manager
+            .try_dispatch(waiter)
+            .expect_err("空きがないのに待機者へ接続を渡しました");
+        // 再キューイングするまでは計数を戻さないこと。
+        assert_eq!(
+            manager.shared.lock_idle().dispatching,
+            1,
+            "処理に失敗した時点でディスパッチの計数が変わりました"
+        );
+
+        manager.push_waiting_front(waiter);
+        {
+            let idle = manager.shared.lock_idle();
+            assert_eq!(
+                idle.dispatching, 0,
+                "再キューイングの後もディスパッチの計数が残っています"
+            );
+            assert_eq!(idle.waiting, 1, "待機者が待機キューへ戻っていません");
+        }
+
+        // キャンセル済みの待機者は読み飛ばし、処理中に数えないこと。
+        drop(reply_rx);
+        assert!(
+            manager.pop_waiter().is_none(),
+            "キャンセル済みの待機者を取り出しました"
+        );
+        let idle = manager.shared.lock_idle();
+        assert_eq!(
+            idle.dispatching, 0,
+            "キャンセル済みの待機者を処理中に数えました"
+        );
+        assert_eq!(
+            idle.waiting, 0,
+            "キャンセル済みの待機者が待機キューに残っています"
+        );
+    }
+
+    /// 待機者へ接続の確立を割り当てたとき、計数が戻ることを確認する。
+    #[tokio::test]
+    async fn test_finish_dispatch_releases_fast_path() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (mut manager, _inner) = test_manager(config);
+
+        let (reply, _reply_rx) = oneshot::channel();
+        // 受信側を生かしたままにして、待機者がキャンセル扱いにならないようにする。
+        let (_cancel_tx, canceled_at) = oneshot::channel();
+        manager.push_waiting_back(Waiter {
+            reply,
+            canceled_at,
+            queued_at: None,
+        });
+        // 接続も貸出もないため、待機者は新しい接続の確立へ回る。
+        manager.try_serve_waiters();
+        assert_eq!(manager.creating, 1, "接続確立タスクが起動されていません");
+        {
+            let idle = manager.shared.lock_idle();
+            assert_eq!(
+                idle.dispatching, 0,
+                "ディスパッチを終えても計数が残っています"
+            );
+            assert_eq!(idle.waiting, 0, "待機者が待機キューに残っています");
+            assert!(
+                idle.can_use_fast_path(),
+                "ディスパッチを終えても高速経路を使えません"
+            );
+        }
+        // 起動した接続確立タスクを残さない。
+        manager.connectors.shutdown().await;
+    }
 
     /// 統計の確定が遅れても、枠待ちにキャンセル後の時間を加えない。
     #[test]

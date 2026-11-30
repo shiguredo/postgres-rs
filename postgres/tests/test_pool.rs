@@ -713,6 +713,74 @@ async fn test_capacity_wait_counts_only_queued_acquisitions() {
     pool.close().await.expect("プールの停止に失敗しました");
 }
 
+/// 待機者へは待機した順に接続が貸し出されることを確認する。
+///
+/// このテストは通常の引き渡し順を確認するものであり、待機者を取り出してから
+/// 再キューイングするまでの競合ウィンドウの回帰試験ではない。そのウィンドウは
+/// `#[tokio::test]` の既定の current_thread では決定的に再現できないため、
+/// `postgres/src/pool.rs` の単体テストで検証する。
+#[tokio::test]
+async fn test_waiters_acquire_connections_in_fifo_order() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 唯一の接続を保持したまま、2 人の待機者を作る。
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+    let mut first = Box::pin(pool.acquire());
+    let mut second = Box::pin(pool.acquire());
+    // 同じタスクから先に first を poll し、待機キューへ先に入れる。
+    poll_fn(|cx| {
+        assert!(
+            first.as_mut().poll(cx).is_pending(),
+            "枠がないのに先の取得が完了しました"
+        );
+        assert!(
+            second.as_mut().poll(cx).is_pending(),
+            "枠がないのに後の取得が完了しました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(stat.waiting, 2, "待機中の取得試行数が一致しません");
+
+    // 接続を返却すると、先に待機した取得だけが接続を受け取る。
+    drop(held);
+    let first_lease = tokio::time::timeout(Duration::from_secs(5), first.as_mut())
+        .await
+        .expect("先に待機した取得が接続を受け取れませんでした")
+        .expect("先に待機した取得が失敗しました");
+    poll_fn(|cx| {
+        assert!(
+            second.as_mut().poll(cx).is_pending(),
+            "先の取得が接続を保持しているのに、後の取得が接続を受け取りました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    // 先の取得が接続を返すと、後に待機した取得が続けて受け取る。
+    drop(first_lease);
+    let second_lease = tokio::time::timeout(Duration::from_secs(5), second.as_mut())
+        .await
+        .expect("後に待機した取得が接続を受け取れませんでした")
+        .expect("後に待機した取得が失敗しました");
+    drop(second_lease);
+    pool.close().await.expect("プールの停止に失敗しました");
+}
+
 mod reuse_safety {
     use super::*;
     use shiguredo_postgres::pool::Pool;
