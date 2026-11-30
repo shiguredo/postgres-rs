@@ -3,7 +3,9 @@
 
 //! NFKC。Unicode Standard Annex #15 の分解、正規順序、再合成。
 //!
-//! 分解表は PostgreSQL 18 が使う Unicode 17.0 と同じである。
+//! 分解表は Unicode 17.0 のデータである。PostgreSQL 18 は Unicode 16.0 を使うが、
+//! SASLprep の検査を通る文字は Unicode 3.2 で割り当て済みであり、
+//! 割り当て済みの文字の正規化は安定しているため、結果は一致する。
 //! 将来の版で変わる可能性がある。
 
 mod decomp;

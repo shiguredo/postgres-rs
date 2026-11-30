@@ -142,6 +142,9 @@ impl ScramClient {
 /// サーバー最初のメッセージを解析して (nonce, salt, iterations) を返す。
 ///
 /// 形式: `r=<nonce>,s=<base64 salt>,i=<iterations>`
+///
+/// RFC 5802 §5.1 は未知の optional extension を無視することを求める。
+/// ただし `m=` で始まる mandatory extension は失敗させる。
 fn parse_server_first(server_first: &str) -> Result<(&str, Vec<u8>, NonZeroU32)> {
     let mut attributes = server_first.split(',');
     let nonce = attributes
@@ -163,10 +166,17 @@ fn parse_server_first(server_first: &str) -> Result<(&str, Vec<u8>, NonZeroU32)>
             "SCRAM iteration count exceeds the maximum of {MAX_SCRAM_ITERATIONS}"
         )));
     }
-    if attributes.next().is_some() {
-        return Err(Error::internal(
-            "Unexpected additional SCRAM server-first attributes",
-        ));
+    for attribute in attributes {
+        // RFC 5802 §7 の extensions は attr-val の並びである。
+        // 未知の optional extension は無視し、mandatory extension (`m=`) だけを拒否する。
+        if attribute.starts_with("m=") {
+            return Err(Error::internal("Unsupported mandatory SCRAM extension"));
+        }
+        if attribute.is_empty() || !attribute.bytes().all(|byte| matches!(byte, 0x21..=0x7e)) {
+            return Err(Error::internal(
+                "Invalid SCRAM server-first extension attribute",
+            ));
+        }
     }
     let salt =
         Base64::decode_vec(salt).map_err(|_| Error::internal("Invalid SCRAM salt base64"))?;
@@ -175,11 +185,31 @@ fn parse_server_first(server_first: &str) -> Result<(&str, Vec<u8>, NonZeroU32)>
 
 /// サーバー最終メッセージを解析して署名を返す。
 ///
-/// 形式: `v=<base64 server signature>`
+/// 形式: `v=<base64 server signature>[,<extensions>]` または `e=<server error>`。
+/// 未知の optional extension は無視し、`e=` はサーバーが返したエラーとして扱う。
 fn parse_server_final(server_final: &str) -> Result<[u8; 32]> {
-    let encoded = server_final
+    let mut attributes = server_final.split(',');
+    let first = attributes
+        .next()
+        .ok_or_else(|| Error::internal("Missing SCRAM server signature"))?;
+    if let Some(error) = first.strip_prefix("e=") {
+        return Err(Error::internal(format!(
+            "SCRAM server reported an authentication error: {error}"
+        )));
+    }
+    let encoded = first
         .strip_prefix("v=")
         .ok_or_else(|| Error::internal("Missing SCRAM server signature"))?;
+    for attribute in attributes {
+        if attribute.starts_with("m=") {
+            return Err(Error::internal("Unsupported mandatory SCRAM extension"));
+        }
+        if attribute.is_empty() || !attribute.bytes().all(|byte| matches!(byte, 0x21..=0x7e)) {
+            return Err(Error::internal(
+                "Invalid SCRAM server-final extension attribute",
+            ));
+        }
+    }
     let mut signature = [0; 32];
     let decoded = Base64::decode(encoded, &mut signature)
         .map_err(|_| Error::internal("Invalid SCRAM server signature base64 or length"))?;
@@ -297,6 +327,34 @@ mod tests {
         assert!(parse_server_first("r=abc123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0").is_err());
         // 未知の属性。
         assert!(parse_server_first("r=abc123,x=1").is_err());
+    }
+
+    /// RFC 5802 の optional extension を無視し、mandatory extension を拒否する。
+    #[test]
+    fn test_parse_server_first_extensions() {
+        // 未知の optional extension は無視する。
+        let parsed = parse_server_first("r=abc123,s=AAAA,i=4096,x=1")
+            .expect("optional extension を無視できませんでした");
+        assert_eq!(parsed.0, "abc123");
+        // mandatory extension は認証を失敗させる。
+        assert!(parse_server_first("r=abc123,s=AAAA,i=4096,m=1").is_err());
+        // 空の extension は本文の破損として拒否する。
+        assert!(parse_server_first("r=abc123,s=AAAA,i=4096,").is_err());
+    }
+
+    /// サーバー最終メッセージの extension とエラーを扱う。
+    #[test]
+    fn test_parse_server_final_extensions() {
+        let signature = Base64::encode_string(&[7_u8; 32]);
+        // 未知の optional extension は無視する。
+        let parsed = parse_server_final(&format!("v={signature},x=1"))
+            .expect("optional extension を無視できませんでした");
+        assert_eq!(parsed, [7_u8; 32]);
+        // サーバーが返した認証エラーは署名の不一致として扱わない。
+        let error = parse_server_final("e=invalid-proof").expect_err("e= を受理しました");
+        assert!(error.to_string().contains("invalid-proof"));
+        // mandatory extension は認証を失敗させる。
+        assert!(parse_server_final(&format!("v={signature},m=1")).is_err());
     }
 
     /// SCRAM のパスワードに SASLprep が適用されることを検証する。

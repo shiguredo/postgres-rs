@@ -6,8 +6,16 @@
 //! SCRAM のパスワードに適用する。失敗したパスワードは呼び出し側が
 //! 生のバイト列のまま使う。PostgreSQL の `pg_saslprep` と同じく、
 //! 写像の結果が空なら失敗である。
-//! 禁止文字と双方向文字の検査は NFKC のあとに行う (RFC 4013 の 2.3 から 2.5)。
-//! 文字クラスは RFC 3454 (Unicode 3.2) の表で、NFKC の分解は Unicode 17.0 である。
+//!
+//! 禁止文字・未割り当て・双方向文字の検査は、NFKC の前の写像後の入力に対して行う。
+//! RFC 4013 は正規化後の文字列を検査するが、PostgreSQL の `pg_saslprep` は
+//! 写像後の入力を検査し、失敗した場合は生のパスワードを使う。SCRAM の
+//! SaltedPassword をサーバーと一致させるため、PostgreSQL の順序に合わせる。
+//!
+//! 文字クラスは RFC 3454 (Unicode 3.2) の表を使う。この検査を通る文字は
+//! Unicode 3.2 で割り当て済みの文字だけであり、Unicode の正規化は
+//! 割り当て済みの文字に対して安定しているため、NFKC の表が Unicode 16.0 でも
+//! 17.0 でも結果は変わらない。
 //! 将来の版で変わる可能性がある。
 
 mod classes;
@@ -74,10 +82,12 @@ pub fn saslprep(input: &str) -> Option<String> {
     if mapped.is_empty() {
         return None;
     }
-    let normalized = nfkc::nfkc(&mapped);
-    if normalized.iter().any(|code| prohibited(*code)) || bidirectional_violation(&normalized) {
+    // PostgreSQL の pg_saslprep と同じく、NFKC の前の入力で禁止文字と
+    // 双方向文字を検査する。ここで拒否した場合は呼び出し側が生のパスワードを使う。
+    if mapped.iter().any(|code| prohibited(*code)) || bidirectional_violation(&mapped) {
         return None;
     }
+    let normalized = nfkc::nfkc(&mapped);
     Some(
         normalized
             .into_iter()
@@ -109,5 +119,18 @@ mod tests {
         assert_eq!(saslprep("\u{00AD}"), None);
         assert_eq!(saslprep(""), None);
         assert_eq!(saslprep("\u{FEFF}a").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn test_checks_prohibited_characters_before_nfkc() {
+        // PostgreSQL の pg_saslprep は NFKC 前の入力で禁止文字と未割り当てを検査する。
+        // U+1D2C は NFKC で 'A' になるが、Unicode 3.2 では未割り当てのため拒否する。
+        // 正規化後の文字列だけを検査すると受理してしまい、サーバーと SaltedPassword が
+        // 食い違って SCRAM 認証に失敗する。
+        assert_eq!(saslprep("\u{1D2C}"), None);
+        // U+0340 は NFKC で U+0300 になるが、入力時点で禁止文字である。
+        assert_eq!(saslprep("\u{0340}"), None);
+        // U+A7F1 は Unicode 3.2 では未割り当てである。
+        assert_eq!(saslprep("\u{A7F1}"), None);
     }
 }
