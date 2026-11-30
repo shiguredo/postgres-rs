@@ -1,7 +1,7 @@
 # 待機者へ渡す返却済み接続に idle 期限を適用して健全な接続を破棄するのを修正する
 
 - Created: 2026-11-30
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: {YYYY-MM-DD}
 
@@ -11,7 +11,7 @@
 
 ## 現状
 
-`postgres/src/pool.rs` の `PoolManager::make_lease` は、呼び出し元を問わず `ManagedConnection::check_idle` で寿命と idle 期限の両方を検査する。`check_idle` は `idle_since` が `Some` のとき、`now - idle_since >= max_idle_time` なら `DiscardReason::IdleExpired` を返す。
+`tokio-postgres/src/pool.rs` の `PoolManager::make_lease` は、呼び出し元を問わず `ManagedConnection::check_idle` で寿命と idle 期限の両方を検査する。`check_idle` は `idle_since` が `Some` のとき、`now - idle_since >= max_idle_time` なら `DiscardReason::IdleExpired` を返す。
 
 - `PoolManager::take_idle_lease` が呼ぶ場合はアイドルキューから取り出した接続なので、`idle_since` による判定は正しい
 - `PoolManager::handle_connector_result` が呼ぶ場合は確立直後の接続で `idle_since` は `None` なので、判定は働かない
@@ -38,5 +38,11 @@
 - `max_idle_time` より長く貸し出した健全な接続を、待機者がいる状態で返却しても `IdleExpired` で破棄されず、待機者へ渡ること
 - このとき `PoolStat::discarded.idle_expired` が増えないこと
 - アイドルキューで `max_idle_time` を超えた接続は、従来どおり `IdleExpired` として破棄されること
-- 長く貸し出した接続の返却で待機者が待たされないことを確認するテストを `postgres/tests/test_pool.rs` に追加すること
-- 既存の `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` のユニットテストがすべて通ること
+- 長く貸し出した接続の返却で待機者が待たされないことを確認するテストを `tokio-postgres/tests/test_pool.rs` に追加すること
+- 既存の `tokio-postgres/tests/test_pool.rs` と `tokio-postgres/src/pool.rs` のユニットテストがすべて通ること
+
+## 解決方法
+
+`PoolManager::make_lease` に `LeaseOrigin` を導入し、アイドルキューから取り出した接続だけ `check_idle` で `max_idle_time` を検査するようにした。返却直後と新規確立の接続は `check` だけを使い、貸出時に `idle_since` を消す。これにより、長く貸し出した健全な接続を待機者へ渡すときに `IdleExpired` と誤判定しない。
+
+回帰テスト `test_returned_connection_is_not_idle_expired_for_waiter` を `tokio-postgres/tests/test_pool.rs` に追加し、`max_idle_time` を超えて貸し出した接続を待機者が受け取れることと、`PoolStat::discarded.idle_expired` が増えないことを確認した。
