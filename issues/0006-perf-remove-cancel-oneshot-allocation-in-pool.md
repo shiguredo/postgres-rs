@@ -1,7 +1,7 @@
 # プール待機要求のキャンセル通知用 oneshot 割り当てを削減する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -41,3 +41,9 @@
 - `test_capacity_wait_counts_only_queued_acquisitions` を含む枠待ち計測テストがすべて通ること
 - 0002 の Direct Handoff 経由で待機者が消費された場合も、確定処理の `recorded` により二重計上しないこと
 - `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` のユニットテストがすべて通ること
+
+## 解決方法
+
+- キャンセル時刻だけを共有する `Arc<CapacityWait>` を導入し、`canceled_at` 用の `oneshot::channel()` を廃止した。`AcquireCancellation::drop` は最初の破棄時刻だけをアトミックに書く
+- 完了時刻とキャンセル時刻の早い方を、`recorded` の比較交換で確定できた 1 回だけ `capacity_wait_duration_total_nanos` に加算する。待機のやり直しごとに `recorded` を戻す
+- `postgres/src/pool.rs` の単体テストを新しい共有状態に更新し、待機前のキャンセル、通常完了、二重計上、Direct Handoff の計上を確認するテストを追加した
