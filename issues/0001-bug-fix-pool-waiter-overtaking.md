@@ -1,7 +1,7 @@
 # PoolManager の pop_waiter で待機者の追い越し・横取りが起きるウィンドウを修正する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -35,3 +35,9 @@
 - 待機者が存在する間は `Pool::try_fast_acquire` がアイドル接続を取得せず、`PooledConnection::try_fast_release` も返却した接続をアイドルキューへ入れないこと。待機者へ直接渡す経路 (0002 で導入する Direct Handoff) はこの条件に反しない
 - 待機者 2 人が FIFO 順に接続を取得することを `postgres/tests/test_pool.rs` の統合テストで確認すること
 - 既存の `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` のユニットテストがすべて通ること
+
+## 解決方法
+
+- `IdleState` に `dispatching` を追加し、高速経路の可否を `waiting == 0` かつ `dispatching == 0` で判定する `IdleState::can_use_fast_path` を導入した
+- `PoolManager::pop_waiter` が生きた待機者を取り出すときに同一ロック下で `dispatching` を加算し、`PoolManager::push_waiting_front` と `PoolManager::finish_dispatch` で減算するようにした
+- `postgres/src/pool.rs` の単体テストに可否判定と計数の検証を、`postgres/tests/test_pool.rs` に待機者 2 人の FIFO 引き渡しテストを追加した
