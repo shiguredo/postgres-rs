@@ -6,6 +6,8 @@
 //! コンテナ上の PostgreSQL に対して、接続の破棄・クローズ・寿命・
 //! トランザクションの後始末・タイムアウトを検証する。
 
+#![expect(clippy::panic, reason = "テストの前提が崩れた場合はテストを失敗させる")]
+
 // このテストバイナリでは一部のヘルパーだけを使うため、
 // 残りのヘルパーが未使用になることを想定する。
 #[expect(dead_code)]
@@ -905,6 +907,8 @@ async fn test_release_hands_connection_directly_to_waiter() {
             max_size: 1,
             min_idle: 0,
             acquire_timeout: Duration::from_secs(10),
+            // Direct Handoff は Fast の返却経路だけで動く。
+            recycling: shiguredo_tokio_postgres::pool::RecyclingMethod::Fast,
             ..Default::default()
         },
     )
@@ -983,6 +987,8 @@ async fn test_close_with_timeout_waits_for_direct_handoff_lease() {
             max_size: 1,
             min_idle: 0,
             acquire_timeout: Duration::from_secs(10),
+            // Direct Handoff は Fast の返却経路だけで動く。
+            recycling: shiguredo_tokio_postgres::pool::RecyclingMethod::Fast,
             ..Default::default()
         },
     )
@@ -1053,6 +1059,8 @@ async fn test_close_with_timeout_closes_handoff_lease_released_during_shutdown()
             max_size: 1,
             min_idle: 0,
             acquire_timeout: Duration::from_secs(10),
+            // Direct Handoff は Fast の返却経路だけで動く。
+            recycling: shiguredo_tokio_postgres::pool::RecyclingMethod::Fast,
             ..Default::default()
         },
     )
@@ -2714,5 +2722,56 @@ async fn test_evict_idle_removes_expired_connection_and_keeps_order() {
     );
     drop(middle);
     drop(newest);
+    pool.close().await.expect("プールの停止に失敗しました");
+}
+
+/// `after_connect` が `connect_timeout` を超えたらプールの起動を失敗させる。
+#[tokio::test]
+async fn test_after_connect_timeout_fails_startup() {
+    helpers::init_tracing();
+    let (mut options, _node) = helpers::build_postgres_options().await;
+    options.connect_timeout = Duration::from_secs(1);
+    let config = PoolConfig {
+        max_size: 1,
+        min_idle: 1,
+        ..Default::default()
+    }
+    .with_after_connect(|_conn| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        })
+    });
+    let started = std::time::Instant::now();
+    let result = shiguredo_tokio_postgres::pool::Pool::start(options, config).await;
+    assert!(result.is_err(), "after_connect の超過を検出しませんでした");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "after_connect のタイムアウトが効いていません"
+    );
+}
+
+/// 0 秒の取得が、健全なアイドル接続を破棄しないことを確認する。
+#[tokio::test]
+async fn test_zero_timeout_does_not_discard_idle_connection() {
+    helpers::init_tracing();
+    let (options, _node) = helpers::build_postgres_options().await;
+    let config = PoolConfig {
+        max_size: 1,
+        min_idle: 1,
+        acquire_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let pool = helpers::start_pool(&options, config).await;
+    // 生存確認の対象になるまでアイドルにする。
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let result = pool.acquire_with_timeout(Duration::ZERO).await;
+    assert!(result.is_err(), "0 秒の取得が待機しました");
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(
+        stat.discarded.ping_failed, 0,
+        "健全なアイドル接続を破棄しました"
+    );
+    assert_eq!(stat.idle, 1, "アイドル接続が失われました");
     pool.close().await.expect("プールの停止に失敗しました");
 }

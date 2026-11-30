@@ -40,9 +40,11 @@ Future の破棄が接続のプロトコル状態を壊しうるため、キャ�
 - マネージャタスクが接続のライフサイクルを管理する。
 - アイドル接続と待機者キューは 1 つの `Mutex<IdleState>` で保護する。
 - 取得・返却の高速経路は、待機者がいない場合に限りロック内で完結する。
-- 健全な接続の返却は、待機者がいれば先頭の待機者へ直接渡す。
+- `RecyclingMethod::Fast` の健全な接続の返却は、待機者がいれば先頭の待機者へ直接渡す。
 - 接続の確立、ロールバック、`DISCARD ALL`、クローズは `JoinSet` の
   別タスクで行い、マネージャを塞がない。
+- 返却時の後始末は既定で `RecyclingMethod::Clean` (`DISCARD ALL`) を行う。
+  `Fast` はセッション状態を次の利用者に残すため、明示した場合だけ使う。
 - 接続確立中の待機者は、タスク ID と対応付けてマネージャが所有する。
   確立タスクが panic しても、待機者へエラーを返せるようにするためである。
 
@@ -109,6 +111,9 @@ idle + active + creating + cleaning + closing <= max_size
 
 - `before_connect` は接続確立前に 1 回呼ぶ。
 - `after_connect` は接続確立後に 1 回呼ぶ。エラーなら接続を破棄する。
+  `connector` と `after_connect` には `connect_timeout` を適用する。
+  同期フックの `before_connect` と同期フック `on_release` / `before_close` は
+  呼び出し側の実装に時間制限を委ねる。
 - `on_acquire` は貸出前に 1 回呼ぶ。実行中に取得がキャンセルされた場合は、
   接続を破棄する。途中まで実行したフックの副作用を次の利用者へ持ち越さないためである。
 - `on_release` は返却時に 1 回呼ぶ。停止中の返却でも呼ぶ。
@@ -127,7 +132,7 @@ idle + active + creating + cleaning + closing <= max_size
 停止処理は完了している。
 `close_with_timeout` は貸出数と `active` が 0 になるまで待ち、成功時には
 返却された接続や停止と競合した高速経路の物理クローズも完了していることを
-保証する。
+保証する。タイムアウトは停止処理の完了待ちと貸出返却待ちの両方に適用する。
 
 停止と貸出の確定は `IdleState` のロックで直列化する。`close` は同じロックの
 下で `closed` を立て、`close_with_timeout` は `lease_count` と `active` の
@@ -148,7 +153,8 @@ ping 中、`on_acquire` 中、確立中のキャンセルでは、接続を再�
 
 ## `try_acquire` の契約
 
-`try_acquire` は空き枠を待たず、新しい接続も確立しない。
+`try_acquire` は最大接続数の空き枠を待たず、新しい接続も確立しない。
+マネージャへの問い合わせと、設定されている `on_acquire` の実行は待つ。
 アイドル状態が長い接続でも ping を行わない。これは、待たずに取得する
 インタフェースとして `try_acquire` を位置付けるためである。
 生存確認を含めて取得したい場合は `acquire` を使うか、

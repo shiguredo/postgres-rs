@@ -72,6 +72,10 @@ type BeforeCloseHook = Arc<dyn Fn(&mut Connection) + Send + Sync>;
 type ConnectionObserver = Arc<dyn Fn(&Connection) + Send + Sync>;
 
 /// 接続をプールに戻すときのセッション状態の扱い。
+///
+/// 既定は [`RecyclingMethod::Clean`] で、返却のたびに `DISCARD ALL` を実行する。
+/// 性能を優先し、セッション状態を利用者間で共有してよい場合だけ
+/// [`RecyclingMethod::Fast`] を明示する。
 #[derive(Clone, Default)]
 pub enum RecyclingMethod {
     /// トランザクションをロールバックするだけで、セッション状態は残す。
@@ -79,13 +83,13 @@ pub enum RecyclingMethod {
     /// `SET`、一時テーブル、`LISTEN`、セッション単位のアドバイザリロックなどは
     /// 次の利用者に持ち越される。状態を残したくない場合は [`RecyclingMethod::Clean`] か
     /// [`RecyclingMethod::Custom`] を使う。
-    #[default]
     Fast,
     /// トランザクションをロールバックし、`DISCARD ALL` でセッションを初期化する。
     ///
     /// `DISCARD ALL` はサーバー側のプリペアドステートメントも破棄するため、
     /// この接続の文キャッシュと、利用者が保持する [`crate::connection::PreparedStatement`] は
     /// 無効になる。取得し直した接続で古い文を実行するとエラーになる。
+    #[default]
     Clean,
     /// 利用者が指定した非同期フックでセッションを後始末する。
     ///
@@ -185,7 +189,8 @@ pub struct PoolConfig {
     pub on_release: Option<ConnectionObserver>,
     /// 接続をプールに戻すときのセッション状態の扱い。
     ///
-    /// 既定は [`RecyclingMethod::Fast`] で、トランザクションのロールバックだけを行う。
+    /// 既定は [`RecyclingMethod::Clean`] で、返却のたびに `DISCARD ALL` を実行する。
+    /// [`RecyclingMethod::Fast`] は `SET` や `LISTEN` などの状態を次の利用者へ残す。
     pub recycling: RecyclingMethod,
 }
 
@@ -232,7 +237,7 @@ impl Default for PoolConfig {
             before_close: None,
             on_acquire: None,
             on_release: None,
-            recycling: RecyclingMethod::Fast,
+            recycling: RecyclingMethod::Clean,
         }
     }
 }
@@ -1098,7 +1103,16 @@ impl Pool {
                 }
 
                 if first_error.is_some() {
-                    connectors.shutdown().await;
+                    // JoinSet::shutdown は完了済みタスクの結果を捨てるため、
+                    // 中断したあとに結果を取り出し、before_close を通して閉じる。
+                    connectors.abort_all();
+                    while let Some(result) = connectors.join_next().await {
+                        if let Ok(Ok(conn)) = result
+                            && conn.conn.is_open()
+                        {
+                            close_connection(conn.conn, config.before_close.clone()).await;
+                        }
+                    }
                     break;
                 }
             }
@@ -1189,6 +1203,26 @@ impl Pool {
         }
 
         let started = Instant::now();
+        if acquire_timeout.is_zero() {
+            // タイムアウトが 0 の場合は、待機せずに完了する高速経路だけを使う。
+            // tokio::time::timeout は内側の Future を 1 回 poll するため、
+            // 通常経路に流すと ping や接続確立を開始してから打ち切り、
+            // 健全なアイドル接続を破棄してしまう。
+            return match self.try_acquire_without_waiting() {
+                Some(lease) => {
+                    self.record_acquired(started);
+                    Ok(lease)
+                }
+                None => {
+                    self.inner
+                        .acquire_timeout_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    Err(Error::interface(
+                        "Timed out waiting for a connection from the pool",
+                    ))
+                }
+            };
+        }
         // 待機せずに完了できる取得は、タイマーを構築せずにここで完了させる。
         // 生存確認や貸出フックが必要な接続は、これまでどおり通常経路に任せる。
         if let Some(lease) = self.try_acquire_without_waiting() {
@@ -1211,7 +1245,9 @@ impl Pool {
 
     /// 空きがあれば接続を 1 つ取得する。
     ///
-    /// アイドル接続がない場合は待機せずに `None` を返す。
+    /// 最大接続数の空きは待たない。アイドル接続がない場合は `None` を返す。
+    /// マネージャへの問い合わせと、設定されている [`PoolConfig::on_acquire`] の
+    /// 実行は待つ。生存確認は行わない。
     /// 新規接続の確立も行わない。
     /// アイドル状態が長い接続でも、このメソッドは生存確認 (`ping`) を行わない。
     /// 生存確認を含めて取得したい場合は [`Pool::acquire`] か、
@@ -1593,6 +1629,7 @@ impl Pool {
     /// すべての接続を破棄し、プールを開いたままにする。
     ///
     /// 貸出中の接続は返却時に破棄される。
+    /// アイドル接続の物理クローズと新しい接続の確立は待たない。
     /// ネットワーク障害やサーバー再起動の後に接続を作り直すときに使う。
     pub async fn reset(&self) -> Result<()> {
         if self.inner.closed.load(Ordering::Acquire) {
@@ -1674,35 +1711,39 @@ impl Pool {
     /// 待つ。停止と貸出の確定は同じ `IdleState` のロックで直列化する。
     /// そのため、この関数が成功した時点でプールが管理していた接続の
     /// 物理クローズも完了している。
-    /// 指定したタイムアウトを超えても返却されない場合はエラーを返す。
+    /// 停止処理と貸出中の接続の返却待ちの両方に同じタイムアウトを適用する。
+    /// 指定したタイムアウトを超えた場合はエラーを返す。
     /// タイムアウトした場合もプール自体は閉じられている。
     pub async fn close_with_timeout(&self, timeout: Duration) -> Result<()> {
-        self.close().await?;
+        let close_and_wait = async {
+            self.close().await?;
 
-        let wait_for_zero = async {
-            loop {
-                // カウント確認前に待機登録し、0 への遷移を取りこぼさない。
-                // 貸出数と active の両方を待ち、高速経路がアイドル接続を
-                // 取り出した後まだ貸出を確定していない状態も含める。
-                let lease_notified = self.inner.lease_zero.notified();
-                let active_notified = self.inner.shared.active_zero.notified();
-                tokio::pin!(lease_notified);
-                tokio::pin!(active_notified);
-                let _ = lease_notified.as_mut().enable();
-                let _ = active_notified.as_mut().enable();
-                if self.inner.lease_count.load(Ordering::Acquire) == 0
-                    && self.inner.shared.active.load(Ordering::Acquire) == 0
-                {
-                    break;
+            let wait_for_zero = async {
+                loop {
+                    // カウント確認前に待機登録し、0 への遷移を取りこぼさない。
+                    // 貸出数と active の両方を待ち、高速経路がアイドル接続を
+                    // 取り出した後まだ貸出を確定していない状態も含める。
+                    let lease_notified = self.inner.lease_zero.notified();
+                    let active_notified = self.inner.shared.active_zero.notified();
+                    tokio::pin!(lease_notified);
+                    tokio::pin!(active_notified);
+                    let _ = lease_notified.as_mut().enable();
+                    let _ = active_notified.as_mut().enable();
+                    if self.inner.lease_count.load(Ordering::Acquire) == 0
+                        && self.inner.shared.active.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = lease_notified => {}
+                        _ = active_notified => {}
+                    }
                 }
-                tokio::select! {
-                    _ = lease_notified => {}
-                    _ = active_notified => {}
-                }
-            }
-            Ok::<(), Error>(())
+                Ok::<(), Error>(())
+            };
+            wait_for_zero.await
         };
-        tokio::time::timeout(timeout, wait_for_zero)
+        tokio::time::timeout(timeout, close_and_wait)
             .await
             .map_err(|_| {
                 Error::interface("Timed out waiting for pooled connections to be released")
@@ -2979,19 +3020,32 @@ async fn establish_connection(
     if let Some(hook) = before_connect {
         hook(&mut options);
     }
+    // 接続の確立と確立直後のフックに上限を設ける。ここが戻らないと
+    // `Pool::start` と `creating` の枠が恒久的に塞がる。
+    let connect_timeout = options.connect_timeout;
     let conn = match connector {
-        Some(connector) => connector(options).await?,
+        Some(connector) => tokio::time::timeout(connect_timeout, connector(options))
+            .await
+            .map_err(|_| Error::operational("Timed out establishing a pooled connection"))??,
         None => Connection::connect(options).await?,
     };
     // 接続確立後にタスクが中断されても、確立済みの接続に before_close を
     // 通してから閉じる。マネージャへ返すときは take でガードを解除する。
     let mut conn = PendingConnectionGuard::new(conn, before_close);
     let created_at = Instant::now();
-    if let Some(hook) = after_connect
-        && let Err(error) = hook(conn.connection_mut()).await
-    {
-        tracing::debug!(error = %error, "after_connect hook rejected a new pooled connection");
-        return Err(error);
+    if let Some(hook) = after_connect {
+        match tokio::time::timeout(connect_timeout, hook(conn.connection_mut())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(error = %error, "after_connect hook rejected a new pooled connection");
+                return Err(error);
+            }
+            Err(_) => {
+                return Err(Error::operational(
+                    "Timed out running the after_connect hook",
+                ));
+            }
+        }
     }
     let conn = conn.take();
     Ok(ManagedConnection {
@@ -3028,7 +3082,13 @@ async fn reset_connection_session(
         }
         RecyclingMethod::Custom(hook) => {
             match tokio::time::timeout(CLEANUP_TIMEOUT, hook(conn)).await {
-                Ok(result) => result,
+                Ok(Ok(())) => {
+                    // フックが DISCARD ALL や DEALLOCATE ALL を実行した場合に備え、
+                    // サーバー側とクライアント側の文の対応をずらさない。
+                    conn.clear_statement_cache();
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
                 Err(_) => Err(Error::operational("Timed out resetting the session state")),
             }
         }
