@@ -14,6 +14,12 @@
 //! - [`protocol`] - ワイヤプロトコルのメッセージとレスポンス型
 //!
 //! TCP/TLS 接続および入出力は本クレートが担当する。
+//!
+//! 対応 OS は Linux / macOS などの Unix 系 OS である。Windows には対応しない。
+//! Unix ドメインソケットを使うため、Windows ではビルドできない。
+
+#[cfg(not(unix))]
+compile_error!("shiguredo_tokio_postgres supports Unix-like operating systems only");
 
 pub use shiguredo_postgres::constants;
 pub use shiguredo_postgres::converters;
