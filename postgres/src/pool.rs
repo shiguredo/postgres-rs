@@ -4,10 +4,10 @@
 //! コネクションプール。
 //!
 //! マネージャタスクが接続のライフサイクルを管理する。
-//! アイドル接続の受け渡しだけは短い Mutex で保護し、貸出・返却の
-//! 高速経路はチャネル往復を避けて直接アイドルキューを操作する。
-//! 待機者がある場合や、フック・ロールバックが必要な場合は
-//! これまでどおりマネージャへ要求を送る。
+//! アイドル接続と待機者キューは短い Mutex で保護し、貸出・返却の
+//! 高速経路はチャネル往復を避けて直接アイドル接続や待機者を操作する。
+//! 待機者がいても、健全な接続の返却はマネージャを介さず待機者へ直接渡す。
+//! フックやロールバックが必要な場合などはこれまでどおりマネージャへ要求を送る。
 //!
 //! 接続の確立、ロールバック、クローズは `JoinSet` で管理する別タスクが
 //! 担当する。マネージャはこれらの完了を待たないため、接続の確立中でも
@@ -284,13 +284,20 @@ impl PoolConfig {
     }
 }
 
-/// アイドル接続と待機者数。取得・返却の高速経路とマネージャで共有する。
+/// アイドル接続と待機者キュー。取得・返却の高速経路とマネージャで共有する。
+///
+/// 待機者キューも同じ Mutex で保護する。待機者の追加とアイドル接続の確認を
+/// 同じロック区間で行わないと、高速返却と取得要求が競合したときに
+/// 返却された接続が待機者から取り残されるためである。
 struct IdleState {
     connections: VecDeque<ManagedConnection>,
-    /// マネージャの待機キューにいる取得要求の数。
+    /// 取得要求の待機キュー。到着順に並ぶ。
+    waiters: VecDeque<Waiter>,
+    /// 待機キューにいる取得要求の数。
     ///
     /// 高速経路は待機者を追い越さないため、この値と `dispatching` が
-    /// どちらも 0 のときだけ使う。
+    /// どちらも 0 のときだけ使う。キャンセルされた待機者も、キューから
+    /// 取り除くまでは数える。
     waiting: usize,
     /// マネージャが待機キューから取り出して処理中の取得要求の数。
     ///
@@ -306,6 +313,7 @@ impl IdleState {
     fn new(connections: VecDeque<ManagedConnection>) -> Self {
         Self {
             connections,
+            waiters: VecDeque::new(),
             waiting: 0,
             dispatching: 0,
         }
@@ -316,7 +324,126 @@ impl IdleState {
     /// 待機キューに要求がある間と、マネージャが取り出した待機者を処理している間は、
     /// 待機者を追い越すことになるため使わない。
     fn can_use_fast_path(&self) -> bool {
-        self.waiting == 0 && self.dispatching == 0
+        self.waiting == 0 && self.can_handoff()
+    }
+
+    /// マネージャを経由せずに待機者へ接続を渡してよいかどうか。
+    ///
+    /// マネージャが待機者を取り出して処理している間は、先頭の待機者が
+    /// キューから見えない。その間に 2 番目の待機者へ渡すと、先頭の
+    /// ディスパッチが失敗して再キューイングされたときに順序が崩れる。
+    fn can_handoff(&self) -> bool {
+        self.dispatching == 0
+    }
+
+    /// 待機者をキューの末尾へ追加する。
+    fn push_waiter_back(&mut self, waiter: Waiter) {
+        self.waiters.push_back(waiter);
+        self.waiting = self.waiters.len();
+    }
+
+    /// ディスパッチに失敗した待機者をキューの先頭へ戻し、ディスパッチの計数を戻す。
+    ///
+    /// このメソッドは [`IdleState::pop_waiter`] が取り出した待機者にだけ使う。
+    fn push_waiter_front(&mut self, waiter: Waiter) {
+        self.waiters.push_front(waiter);
+        self.waiting = self.waiters.len();
+        debug_assert_eq!(
+            self.dispatching, 1,
+            "dispatching must be 1 when a waiter is requeued"
+        );
+        self.dispatching = self.dispatching.saturating_sub(1);
+    }
+
+    /// 待機者を追加し、同じロック区間でアイドル接続の有無を確認する。
+    ///
+    /// アイドル接続があれば先頭の生きた待機者を取り出し、ディスパッチ中として
+    /// 計上する。返された待機者は、呼び出し側がロックを解放してから処理する。
+    /// 高速返却が待機者の追加と同時にアイドル接続を増やしても、この確認を
+    /// 同じ区間で行うことで取り残さない。
+    fn enqueue_waiter(&mut self, waiter: Waiter, inner: Option<&PoolInner>) -> Option<Waiter> {
+        self.push_waiter_back(waiter);
+        if self.connections.is_empty() {
+            return None;
+        }
+        self.pop_waiter(inner)
+    }
+
+    /// 待機キューの先頭から生きた待機者を取り出し、ディスパッチ中として計上する。
+    ///
+    /// 取り出すまでにキャンセルされた待機者は、待ち時間を確定させて読み飛ばす。
+    fn pop_waiter(&mut self, inner: Option<&PoolInner>) -> Option<Waiter> {
+        loop {
+            let mut waiter = self.waiters.pop_front()?;
+            self.waiting = self.waiters.len();
+            if !waiter.reply.is_closed() {
+                debug_assert_eq!(
+                    self.dispatching, 0,
+                    "dispatching must be zero before a waiter is taken"
+                );
+                self.dispatching += 1;
+                return Some(waiter);
+            }
+            if let Some(inner) = inner {
+                record_capacity_wait(&mut waiter, Instant::now(), inner);
+            }
+        }
+    }
+
+    /// Direct Handoff の対象になる先頭の生きた待機者を取り出す。
+    ///
+    /// マネージャが待機者を取り出して処理している間は、先頭の待機者が
+    /// キューから見えない。その間に 2 番目の待機者へ渡すと、先頭の
+    /// ディスパッチが失敗して再キューイングされたときに順序が崩れるため、
+    /// `dispatching` が 0 でない間は取り出さず `None` を返す。
+    /// 接続を持つ側が同じロック区間で待機者を取り出すため、`dispatching` は
+    /// 加算しない。接続を持たない待機者がキュー外に出る区間が生じないからである。
+    fn take_handoff_waiter(&mut self, inner: Option<&PoolInner>) -> Option<Waiter> {
+        if !self.can_handoff() {
+            return None;
+        }
+        loop {
+            let mut waiter = self.waiters.pop_front()?;
+            self.waiting = self.waiters.len();
+            if !waiter.reply.is_closed() {
+                return Some(waiter);
+            }
+            if let Some(inner) = inner {
+                record_capacity_wait(&mut waiter, Instant::now(), inner);
+            }
+        }
+    }
+
+    /// ディスパッチを終えたことを記録する。
+    fn finish_dispatch(&mut self) {
+        debug_assert_eq!(
+            self.dispatching, 1,
+            "dispatching must be 1 when a dispatch finishes"
+        );
+        self.dispatching = self.dispatching.saturating_sub(1);
+    }
+
+    /// キャンセル済みの待機者を取り除き、待ち時間を確定させる。
+    fn prune_canceled_waiters(&mut self, inner: Option<&PoolInner>) -> usize {
+        let now = Instant::now();
+        self.waiters.retain_mut(|waiter| {
+            if waiter.reply.is_closed() {
+                if let Some(inner) = inner {
+                    record_capacity_wait(waiter, now, inner);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.waiting = self.waiters.len();
+        self.waiting
+    }
+
+    /// 待機キューを空にし、待機者をすべて取り出す。
+    fn take_all_waiters(&mut self) -> Vec<Waiter> {
+        self.waiting = 0;
+        self.waiters.drain(..).collect()
     }
 }
 
@@ -349,6 +476,10 @@ struct PoolInner {
     acquire_timeout_total: AtomicU64,
     /// 取得に要した時間の合計 (ナノ秒)。
     acquire_duration_total_nanos: AtomicU64,
+    /// 枠待ちに入った取得試行の延べ数。
+    capacity_wait_total: AtomicU64,
+    /// 枠待ちを終えた取得試行の待ち時間の合計 (ナノ秒)。
+    capacity_wait_duration_total_nanos: AtomicU64,
     /// 現在貸し出している接続数。
     lease_count: AtomicUsize,
     /// 貸出数が 0 になったことを待機者へ知らせる。
@@ -715,6 +846,8 @@ impl Pool {
             acquired_total: AtomicU64::new(0),
             acquire_timeout_total: AtomicU64::new(0),
             acquire_duration_total_nanos: AtomicU64::new(0),
+            capacity_wait_total: AtomicU64::new(0),
+            capacity_wait_duration_total_nanos: AtomicU64::new(0),
             lease_count: AtomicUsize::new(0),
             lease_zero: Notify::new(),
         });
@@ -731,11 +864,8 @@ impl Pool {
             created_total: startup_connections,
             closed_total: 0,
             discarded: PoolDiscardStat::default(),
-            capacity_wait_total: 0,
-            capacity_wait_duration_total: Duration::ZERO,
             lifetime_counter: startup_connections,
             generation: 0,
-            waiting: VecDeque::new(),
             request_rx,
             connectors: JoinSet::new(),
             replenishers: JoinSet::new(),
@@ -842,7 +972,10 @@ impl Pool {
 
     /// 取得と生存確認を繰り返す。
     async fn acquire_with_retry(&self) -> Result<PooledConnection> {
-        let started = Instant::now();
+        // 待ち時間が確実に正になるよう、開始時刻を過去にずらす。
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("開始時刻を過去にずらせませんでした");
         // 貸出フックが拒否した接続のエラー。すべて拒否された場合はこれを返す。
         let mut rejected = None;
         // 生存確認の前後に貸出条件が崩れた接続を捨てながら取得を試みる。
@@ -1172,11 +1305,13 @@ impl PooledConnection {
         tracing::debug!(?reason, "Connection discarded from pool");
     }
 
-    /// フックもロールバックも不要な接続を、マネージャを介さずに返却する。
+    /// フックもロールバックも不要な健全な接続を、マネージャを介さずに返却する。
     ///
-    /// 待機中の要求やマネージャが処理中の待機者がいる場合、接続が未同期・
-    /// トランザクション中・寿命切れの場合、フックが設定されている場合は `false` を
-    /// 返し、マネージャ経由の返却へフォールバックする。
+    /// 待機者がいれば、先頭の生きた待機者へ貸出を移転する (Direct Handoff)。
+    /// マネージャが待機者を取り出して処理している間は、先頭の待機者が
+    /// キューから見えないため移転しない。接続が未同期・トランザクション中・
+    /// 寿命切れの場合、フックが設定されている場合も `false` を返し、
+    /// マネージャ経由の返却へフォールバックする。
     fn try_fast_release(&mut self) -> bool {
         if self.discard_on_drop.is_some()
             || self.inner.closed.load(Ordering::Acquire)
@@ -1189,31 +1324,64 @@ impl PooledConnection {
         let Some(mut conn) = self.conn.take() else {
             return false;
         };
-        let mut idle = self.inner.shared.lock_idle();
-        // close と reset は idle ロックの外で closed を立て、内側で世代を進める。
-        // 判定はロック取得後に行い、停止・リセットとの競合を避ける。
-        if self.inner.closed.load(Ordering::Acquire) || !idle.can_use_fast_path() {
-            drop(idle);
-            self.conn = Some(conn);
-            return false;
+        // 待機者の確認と取り出しは接続の検査と同じロック区間で行う。別々の
+        // ロック取得に分けると、その間にマネージャのディスパッチが割り込み、
+        // 先頭待機者の順序が崩れる可能性があるためである。
+        let handoff = {
+            let mut idle = self.inner.shared.lock_idle();
+            // reset は idle ロックの中で世代を進めるため、この判定とは排他できる。
+            // close は closed をロックの外で立てるため、判定の直後に閉じることも
+            // あるが、その場合も受け手の検査が停止として破棄し、貸出数は移転で
+            // 変わらないため close_with_timeout の待ちは保たれる。
+            if self.inner.closed.load(Ordering::Acquire) || !idle.can_handoff() {
+                drop(idle);
+                self.conn = Some(conn);
+                return false;
+            }
+            let generation = self.inner.generation.load(Ordering::Acquire);
+            if conn.check(generation).is_err() {
+                drop(idle);
+                self.conn = Some(conn);
+                return false;
+            }
+            match idle.take_handoff_waiter(Some(self.inner.as_ref())) {
+                Some(mut waiter) => {
+                    // 貸出をそのまま移転するため、送り手と受け手を合わせた
+                    // `active` と `lease_count` は増減しない。直ちに貸し出すので
+                    // アイドル時刻は付けない。
+                    conn.idle_since = None;
+                    record_capacity_wait(&mut waiter, Instant::now(), &self.inner);
+                    let lease = PooledConnection {
+                        conn: Some(conn),
+                        inner: Arc::clone(&self.inner),
+                        released: false,
+                        discard_on_drop: None,
+                    };
+                    Some((waiter, lease))
+                }
+                None => {
+                    // 待機者がいない場合は従来どおりアイドルキューへ戻す。
+                    conn.idle_since = Some(Instant::now());
+                    idle.connections.push_back(conn);
+                    let _ = self.inner.shared.active.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |count| Some(count.saturating_sub(1)),
+                    );
+                    self.inner.lease_released();
+                    None
+                }
+            }
+        };
+        // 送信はロックを解放してから行う。`PooledConnection` の Drop は
+        // `lock_idle` を取り直すため、ロック保持中に接続を drop してはならない。
+        if let Some((waiter, lease)) = handoff
+            && waiter.reply.send(Ok(lease)).is_err()
+        {
+            // 送信に失敗した接続は、ここまでに drop されて既存の返却経路
+            // (高速返却またはマネージャ経由) に委ねられている。
+            tracing::debug!("Failed to hand a connection directly to a waiter");
         }
-        let generation = self.inner.generation.load(Ordering::Acquire);
-        if conn.check(generation).is_err() {
-            drop(idle);
-            self.conn = Some(conn);
-            return false;
-        }
-        conn.idle_since = Some(Instant::now());
-        idle.connections.push_back(conn);
-        let _ = self
-            .inner
-            .shared
-            .active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_sub(1))
-            });
-        self.inner.lease_released();
-        drop(idle);
         self.released = true;
         true
     }
@@ -1358,13 +1526,10 @@ struct PoolManager {
     /// 破棄した接続の延べ数。
     closed_total: u64,
     discarded: PoolDiscardStat,
-    capacity_wait_total: u64,
-    capacity_wait_duration_total: Duration,
     /// 次に作る接続のジッター計算に使う番号。
     lifetime_counter: u64,
     /// 接続の世代。リセットするたびに増える。
     generation: u64,
-    waiting: VecDeque<Waiter>,
     request_rx: mpsc::UnboundedReceiver<PoolRequest>,
     /// 接続確立タスク (取得要求付き)。
     connectors: JoinSet<ConnectorOutcome>,
@@ -1477,51 +1642,26 @@ impl PoolManager {
             });
     }
 
-    fn push_waiting_back(&mut self, waiter: Waiter) {
-        let mut idle = self.shared.lock_idle();
-        self.waiting.push_back(waiter);
-        idle.waiting = self.waiting.len();
-    }
-
-    /// 処理に失敗した待機者を待機キューの先頭へ戻し、ディスパッチの計数を戻す。
-    ///
-    /// `dispatching` の減算と `idle.waiting` の更新は同じロック取得で行う。
-    /// この関数は `PoolManager::pop_waiter` が取り出した待機者にだけ使う。
-    fn push_waiting_front(&mut self, waiter: Waiter) {
-        let mut idle = self.shared.lock_idle();
-        self.waiting.push_front(waiter);
-        idle.waiting = self.waiting.len();
-        debug_assert_eq!(
-            idle.dispatching, 1,
-            "dispatching must be 1 when a waiter is requeued"
-        );
-        idle.dispatching = idle.dispatching.saturating_sub(1);
-    }
-
-    /// 待機者へのディスパッチを終えたことを記録する。
-    ///
-    /// 接続の受け渡し・新規接続の確立依頼・破棄のいずれで終わった場合も、
-    /// `PoolManager::pop_waiter` で加算した計数をここで戻す。
-    fn finish_dispatch(&self) {
-        let mut idle = self.shared.lock_idle();
-        debug_assert_eq!(
-            idle.dispatching, 1,
-            "dispatching must be 1 when a dispatch finishes"
-        );
-        idle.dispatching = idle.dispatching.saturating_sub(1);
-    }
-
     /// 現在の状態を取得する。
     fn snapshot(&self) -> PoolStat {
-        let (acquired_total, acquire_timeout_total, acquire_duration_total_nanos) =
-            match self.inner.upgrade() {
-                Some(inner) => (
-                    inner.acquired_total.load(Ordering::Relaxed),
-                    inner.acquire_timeout_total.load(Ordering::Relaxed),
-                    inner.acquire_duration_total_nanos.load(Ordering::Relaxed),
-                ),
-                None => (0, 0, 0),
-            };
+        let (
+            acquired_total,
+            acquire_timeout_total,
+            acquire_duration_total_nanos,
+            capacity_wait_total,
+            capacity_wait_duration_total_nanos,
+        ) = match self.inner.upgrade() {
+            Some(inner) => (
+                inner.acquired_total.load(Ordering::Relaxed),
+                inner.acquire_timeout_total.load(Ordering::Relaxed),
+                inner.acquire_duration_total_nanos.load(Ordering::Relaxed),
+                inner.capacity_wait_total.load(Ordering::Relaxed),
+                inner
+                    .capacity_wait_duration_total_nanos
+                    .load(Ordering::Relaxed),
+            ),
+            None => (0, 0, 0, 0, 0),
+        };
         let idle = self.shared.lock_idle();
         PoolStat {
             max_size: self.config.max_size,
@@ -1535,8 +1675,8 @@ impl PoolManager {
             acquired_total,
             acquire_timeout_total,
             acquire_duration_total: Duration::from_nanos(acquire_duration_total_nanos),
-            capacity_wait_total: self.capacity_wait_total,
-            capacity_wait_duration_total: self.capacity_wait_duration_total,
+            capacity_wait_total,
+            capacity_wait_duration_total: Duration::from_nanos(capacity_wait_duration_total_nanos),
             created_total: self.created_total,
             closed_total: self.closed_total,
             discarded: self.discarded,
@@ -1545,9 +1685,9 @@ impl PoolManager {
 
     /// 空きがあれば新規接続を作らずに渡す。
     fn handle_try_acquire(&mut self, reply: oneshot::Sender<Option<PooledConnection>>) {
-        self.prune_canceled_waiters();
+        let waiting = self.prune_canceled_waiters();
         // 待機中の要求がある場合は、順番を守るため割り込まない。
-        if !self.waiting.is_empty() || reply.is_closed() {
+        if waiting > 0 || reply.is_closed() {
             let _ = reply.send(None);
             return;
         }
@@ -1606,9 +1746,9 @@ impl PoolManager {
                 self.finish_wait(&mut waiter, available_at);
                 // 受信側が既に破棄されている場合、接続は Drop 経由で返却される。
                 let _ = waiter.reply.send(Ok(lease));
-                self.finish_dispatch();
+                self.shared.lock_idle().finish_dispatch();
             } else {
-                self.push_waiting_front(waiter);
+                self.shared.lock_idle().push_waiter_front(waiter);
             }
         } else {
             conn.idle_since = Some(Instant::now());
@@ -1644,62 +1784,63 @@ impl PoolManager {
     }
 
     /// 枠待ちを終了させ、実際の待ち時間を合計に加える。
-    fn finish_wait(&mut self, waiter: &mut Waiter, end: Instant) {
-        record_capacity_wait(waiter, end, &mut self.capacity_wait_duration_total);
+    fn finish_wait(&self, waiter: &mut Waiter, end: Instant) {
+        if let Some(inner) = self.inner.upgrade() {
+            record_capacity_wait(waiter, end, &inner);
+        }
     }
 
     /// キャンセル済みの要求を除き、待ち時間を確定させる。
-    fn prune_canceled_waiters(&mut self) {
-        let mut idle = self.shared.lock_idle();
-        self.waiting.retain_mut(|waiter| {
-            if waiter.reply.is_closed() {
-                record_capacity_wait(
-                    waiter,
-                    Instant::now(),
-                    &mut self.capacity_wait_duration_total,
-                );
-                false
-            } else {
-                true
-            }
-        });
-        idle.waiting = self.waiting.len();
+    fn prune_canceled_waiters(&mut self) -> usize {
+        let inner = self.inner.upgrade();
+        self.shared
+            .lock_idle()
+            .prune_canceled_waiters(inner.as_deref())
     }
 
     /// 待機中の要求を取り出す。既に破棄された要求は読み飛ばす。
     fn pop_waiter(&mut self) -> Option<Waiter> {
-        let mut idle = self.shared.lock_idle();
-        loop {
-            let mut waiter = self.waiting.pop_front()?;
-            idle.waiting = self.waiting.len();
-            if !waiter.reply.is_closed() {
-                // 処理し終えるまで高速経路を止めるため、同じロック取得で計上する。
-                debug_assert_eq!(
-                    idle.dispatching, 0,
-                    "dispatching must be zero before a waiter is taken"
-                );
-                idle.dispatching += 1;
-                return Some(waiter);
-            }
-            drop(idle);
-            self.finish_wait(&mut waiter, Instant::now());
-            idle = self.shared.lock_idle();
-        }
+        let inner = self.inner.upgrade();
+        self.shared.lock_idle().pop_waiter(inner.as_deref())
     }
 
     /// 新しい取得要求を処理し、枯渇時だけ枠待ちを開始する。
     fn handle_acquire(&mut self, waiter: Waiter) {
+        // 先客を待たせないよう、新しい要求より先に既存の待機者を処理する。
+        // 待機者をキューへ入れた直後の再確認は `enqueue_waiter` が同じロック区間で
+        // 行うため、ここで `try_serve_waiters` を再度呼ぶことはしない。
         self.try_serve_waiters();
         if waiter.reply.is_closed() {
             return;
         }
-        if let Err(mut waiter) = self.try_dispatch(waiter) {
-            waiter.queued_at = Some(Instant::now());
-            self.capacity_wait_total += 1;
-            self.push_waiting_back(waiter);
-            // 高速返却が同時にアイドルを増やした可能性があるため、
-            // 待機キューへ入れた直後にもう一度処理する。
-            self.try_serve_waiters();
+        if let Err(waiter) = self.try_dispatch(waiter) {
+            self.enqueue_waiter(waiter);
+        }
+    }
+
+    /// 新しい待機者をキューへ入れる。
+    ///
+    /// 待機者の追加とアイドル接続の確認を 1 回のロック取得で行う。アイドル接続が
+    /// あれば先頭の待機者を取り出してディスパッチし、ロックを解放してから処理する。
+    /// 待機キューへ入れた直後に待機者を処理し直す往復を、この同一区間の確認で置き換える。
+    fn enqueue_waiter(&mut self, mut waiter: Waiter) {
+        waiter.queued_at = Some(Instant::now());
+        let inner = self.inner.upgrade();
+        if let Some(inner) = &inner {
+            inner.capacity_wait_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let popped = {
+            let mut idle = self.shared.lock_idle();
+            idle.enqueue_waiter(waiter, inner.as_deref())
+        };
+        if let Some(waiter) = popped {
+            // ディスパッチを確定した場合も再キューイングした場合も、
+            // 取り出し時に加算した `dispatching` をここで戻す。
+            if let Err(waiter) = self.try_dispatch(waiter) {
+                self.shared.lock_idle().push_waiter_front(waiter);
+            } else {
+                self.shared.lock_idle().finish_dispatch();
+            }
         }
     }
 
@@ -1707,10 +1848,10 @@ impl PoolManager {
     fn try_serve_waiters(&mut self) {
         while let Some(waiter) = self.pop_waiter() {
             if let Err(waiter) = self.try_dispatch(waiter) {
-                self.push_waiting_front(waiter);
+                self.shared.lock_idle().push_waiter_front(waiter);
                 break;
             }
-            self.finish_dispatch();
+            self.shared.lock_idle().finish_dispatch();
         }
     }
 
@@ -1767,16 +1908,25 @@ impl PoolManager {
         if self.replenishment_paused {
             return;
         }
-        loop {
-            let (idle_len, total) = {
-                let idle = self.shared.lock_idle();
-                (idle.connections.len(), self.total_locked(&idle))
-            };
-            let idle_needed = idle_len + self.replenishing < self.config.min_idle;
-            let total_needed = total < self.config.min_size;
-            if (!idle_needed && !total_needed) || total >= self.config.max_size {
-                break;
-            }
+        // 補充の要否は 1 回のロック取得で判定する。`spawn_replenisher` は
+        // `creating` と `replenishing` を同期的に増やすため、ロックを解放しても
+        // 何回起動すればよいかはこの時点で確定できる。
+        let spawn_count = {
+            let idle = self.shared.lock_idle();
+            let idle_len = idle.connections.len();
+            let total = self.total_locked(&idle);
+            let idle_needed = self
+                .config
+                .min_idle
+                .saturating_sub(idle_len + self.replenishing);
+            let total_needed = self.config.min_size.saturating_sub(total);
+            // total は補充を 1 回起動するたびに 1 増える。両方の下限を満たす
+            // 最小の起動回数を、最大接続数の空きで上限を付けて求める。
+            idle_needed
+                .max(total_needed)
+                .min(self.config.max_size.saturating_sub(total))
+        };
+        for _ in 0..spawn_count {
             self.spawn_replenisher();
         }
     }
@@ -2056,12 +2206,7 @@ impl PoolManager {
 
     /// プールを停止する。
     async fn shutdown(&mut self) {
-        let waiters = {
-            let mut idle = self.shared.lock_idle();
-            let waiters = self.waiting.drain(..).collect::<Vec<_>>();
-            idle.waiting = 0;
-            waiters
-        };
+        let waiters = self.shared.lock_idle().take_all_waiters();
         for mut waiter in waiters {
             self.finish_wait(&mut waiter, Instant::now());
             let _ = waiter
@@ -2091,10 +2236,19 @@ impl PoolManager {
 }
 
 /// タイムアウトやキャンセルの時刻は、マネージャがそれを検知した時刻とは異なる。
-fn record_capacity_wait(waiter: &mut Waiter, end: Instant, total: &mut Duration) {
+///
+/// 待ち時間はアトミックへ加算する。待機者を消費するのがマネージャでも
+/// 高速返却の Direct Handoff でも、同じ規則で記録できるようにするためである。
+fn record_capacity_wait(waiter: &mut Waiter, end: Instant, inner: &PoolInner) {
     if let Some(start) = waiter.queued_at.take() {
         let end = waiter.canceled_at.try_recv().map_or(end, |at| at.min(end));
-        *total = total.saturating_add(end.saturating_duration_since(start));
+        let nanos = end
+            .saturating_duration_since(start)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        inner
+            .capacity_wait_duration_total_nanos
+            .fetch_add(nanos, Ordering::Relaxed);
     }
 }
 
@@ -2229,6 +2383,8 @@ mod tests {
             acquired_total: AtomicU64::new(0),
             acquire_timeout_total: AtomicU64::new(0),
             acquire_duration_total_nanos: AtomicU64::new(0),
+            capacity_wait_total: AtomicU64::new(0),
+            capacity_wait_duration_total_nanos: AtomicU64::new(0),
             lease_count: AtomicUsize::new(0),
             lease_zero: Notify::new(),
         });
@@ -2245,11 +2401,8 @@ mod tests {
             created_total: 0,
             closed_total: 0,
             discarded: PoolDiscardStat::default(),
-            capacity_wait_total: 0,
-            capacity_wait_duration_total: Duration::ZERO,
             lifetime_counter: 0,
             generation: 0,
-            waiting: VecDeque::new(),
             request_rx,
             connectors: JoinSet::new(),
             replenishers: JoinSet::new(),
@@ -2297,7 +2450,7 @@ mod tests {
 
         let (reply, reply_rx) = oneshot::channel();
         let (_cancel_tx, canceled_at) = oneshot::channel();
-        manager.push_waiting_back(Waiter {
+        manager.shared.lock_idle().push_waiter_back(Waiter {
             reply,
             canceled_at,
             queued_at: None,
@@ -2332,7 +2485,7 @@ mod tests {
             "処理に失敗した時点でディスパッチの計数が変わりました"
         );
 
-        manager.push_waiting_front(waiter);
+        manager.shared.lock_idle().push_waiter_front(waiter);
         {
             let idle = manager.shared.lock_idle();
             assert_eq!(
@@ -2372,7 +2525,7 @@ mod tests {
         let (reply, _reply_rx) = oneshot::channel();
         // 受信側を生かしたままにして、待機者がキャンセル扱いにならないようにする。
         let (_cancel_tx, canceled_at) = oneshot::channel();
-        manager.push_waiting_back(Waiter {
+        manager.shared.lock_idle().push_waiter_back(Waiter {
             reply,
             canceled_at,
             queued_at: None,
@@ -2399,6 +2552,12 @@ mod tests {
     /// 統計の確定が遅れても、枠待ちにキャンセル後の時間を加えない。
     #[test]
     fn test_capacity_wait_uses_cancellation_instant() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
         let (reply, _rx) = oneshot::channel();
         let (cancel, canceled_at) = oneshot::channel();
         let started = Instant::now();
@@ -2411,16 +2570,152 @@ mod tests {
         cancel
             .send(started + elapsed)
             .expect("キャンセル時刻を送信できませんでした");
-        let mut total = Duration::ZERO;
         let detected_at = started + Duration::from_secs(1);
 
-        record_capacity_wait(&mut waiter, detected_at, &mut total);
+        record_capacity_wait(&mut waiter, detected_at, &inner);
         assert_eq!(
-            total, elapsed,
+            Duration::from_nanos(
+                inner
+                    .capacity_wait_duration_total_nanos
+                    .load(Ordering::Relaxed)
+            ),
+            elapsed,
             "キャンセルの検出遅れが枠待ち時間に加算されました"
         );
-        record_capacity_wait(&mut waiter, detected_at, &mut total);
-        assert_eq!(total, elapsed, "同じ枠待ち時間が重複計上されました");
+        record_capacity_wait(&mut waiter, detected_at, &inner);
+        assert_eq!(
+            Duration::from_nanos(
+                inner
+                    .capacity_wait_duration_total_nanos
+                    .load(Ordering::Relaxed)
+            ),
+            elapsed,
+            "同じ枠待ち時間が重複計上されました"
+        );
+    }
+
+    /// Direct Handoff がマネージャのディスパッチ中には行われないことを確認する。
+    #[test]
+    fn test_direct_handoff_requires_no_dispatching_waiter() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let mut idle = IdleState::new(VecDeque::new());
+        let (reply, _reply_rx) = oneshot::channel();
+        let (_cancel_tx, canceled_at) = oneshot::channel();
+        idle.push_waiter_back(Waiter {
+            reply,
+            canceled_at,
+            queued_at: None,
+        });
+
+        // マネージャが先頭の待機者を取り出している間は、2 番目の待機者へ
+        // 渡して順序を崩さないよう Direct Handoff を行わない。
+        idle.dispatching = 1;
+        assert!(
+            !idle.can_handoff(),
+            "処理中の待機者がいるのに Direct Handoff を許可しました"
+        );
+        assert!(
+            idle.take_handoff_waiter(Some(inner.as_ref())).is_none(),
+            "処理中の待機者がいるのに Direct Handoff を行いました"
+        );
+        assert_eq!(
+            idle.waiting, 1,
+            "Direct Handoff の拒否で待機者が失われました"
+        );
+        assert_eq!(
+            idle.dispatching, 1,
+            "Direct Handoff の拒否でディスパッチの計数が変わりました"
+        );
+
+        // ディスパッチが終われば、先頭の待機者を取り出せる。
+        idle.dispatching = 0;
+        assert!(
+            idle.can_handoff(),
+            "処理中の待機者がいないのに Direct Handoff を拒否しました"
+        );
+        assert!(
+            idle.take_handoff_waiter(Some(inner.as_ref())).is_some(),
+            "処理中の待機者がいないのに Direct Handoff を行えません"
+        );
+        assert_eq!(idle.waiting, 0, "待機者を取り出せませんでした");
+        assert_eq!(
+            idle.dispatching, 0,
+            "Direct Handoff でディスパッチの計数が加算されました"
+        );
+    }
+
+    /// キャンセル済みの待機者を Direct Handoff の対象にしないことを確認する。
+    #[test]
+    fn test_direct_handoff_skips_canceled_waiter() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let mut idle = IdleState::new(VecDeque::new());
+        let (reply, reply_rx) = oneshot::channel();
+        let (cancel, canceled_at) = oneshot::channel();
+        let started = Instant::now();
+        idle.push_waiter_back(Waiter {
+            reply,
+            canceled_at,
+            queued_at: Some(started),
+        });
+        drop(reply_rx);
+        let elapsed = Duration::from_millis(10);
+        cancel
+            .send(started + elapsed)
+            .expect("キャンセル時刻を送信できませんでした");
+
+        assert!(
+            idle.take_handoff_waiter(Some(inner.as_ref())).is_none(),
+            "キャンセル済みの待機者に接続を渡しました"
+        );
+        assert_eq!(
+            idle.waiting, 0,
+            "キャンセル済みの待機者が待機キューに残っています"
+        );
+        assert!(
+            inner
+                .capacity_wait_duration_total_nanos
+                .load(Ordering::Relaxed)
+                > 0,
+            "キャンセル済みの待機者の枠待ち時間が記録されていません"
+        );
+    }
+
+    /// 補充の要否を 1 回のロック取得で判定し、必要な数だけ起動することを確認する。
+    #[tokio::test]
+    async fn test_maybe_replenish_starts_required_connections() {
+        let config = PoolConfig {
+            max_size: 3,
+            min_idle: 3,
+            min_size: 0,
+            ..Default::default()
+        };
+        let (mut manager, _inner) = test_manager(config);
+
+        manager.maybe_replenish();
+        assert_eq!(
+            manager.replenishing, 3,
+            "min_idle 分の補充が起動されていません"
+        );
+        assert_eq!(manager.creating, 3, "確立中の接続数が一致しません");
+
+        // 最大接続数に達しているため、これ以上は起動しない。
+        manager.maybe_replenish();
+        assert_eq!(
+            manager.replenishing, 3,
+            "最大接続数を超えて補充が起動されました"
+        );
+        // 起動した接続確立タスクを残さない。
+        manager.replenishers.shutdown().await;
     }
 
     /// 設定の検証が不正な値を拒否することを確認する。

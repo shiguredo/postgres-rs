@@ -713,6 +713,225 @@ async fn test_capacity_wait_counts_only_queued_acquisitions() {
     pool.close().await.expect("プールの停止に失敗しました");
 }
 
+/// 貸出中の接続が待機者へ直接受け渡されることを確認する。
+///
+/// 貸出中の接続を drop した後、マネージャタスクを poll せずに待機者の
+/// Future を poll する。Direct Handoff が成立していなければ、待機者の
+/// Future は Pending のままになる。
+#[tokio::test]
+async fn test_release_hands_connection_directly_to_waiter() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+    let mut waiting = Box::pin(pool.acquire());
+    // 待機者の Future を 1 回 poll し、取得要求をマネージャへ送る。
+    poll_fn(|cx| {
+        assert!(
+            waiting.as_mut().poll(cx).is_pending(),
+            "枠がないのに接続を取得できました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    // 統計を待つことで、マネージャが取得要求を待機キューへ入れたことを確定させる。
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(stat.waiting, 1, "待機中の取得試行数が一致しません");
+    assert_eq!(stat.active, 1, "貸出中の接続数が一致しません");
+
+    // 貸出中の接続を drop すると、マネージャを介さずに待機者へ移転される。
+    drop(held);
+    // ここから待機者の Future を poll するまで他のタスクを進めない。
+    // マネージャを poll しなければ、Direct Handoff が成立しない限り Pending のままになる。
+    let lease = poll_fn(|cx| match waiting.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending => panic!("貸出中の接続が待機者へ直接受け渡されませんでした"),
+    })
+    .await
+    .expect("待機していた接続の取得に失敗しました");
+
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(
+        stat.active, 1,
+        "Direct Handoff の前後で貸出中の接続数が変わりました"
+    );
+    assert_eq!(stat.waiting, 0, "待機中の取得試行が残っています");
+    assert_eq!(
+        stat.capacity_wait_total, 1,
+        "待機者の枠待ちの回数が記録されていません"
+    );
+    assert!(
+        stat.capacity_wait_duration_total > Duration::ZERO,
+        "待機者の枠待ち時間が記録されていません"
+    );
+
+    // Direct Handoff の直後も高速経路が再び使えること。
+    // マネージャを poll しないため、高速取得と高速返却が使えなければ Pending になる。
+    drop(lease);
+    let mut fast = Box::pin(pool.try_acquire());
+    let fast_lease = poll_fn(|cx| match fast.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending => panic!("Direct Handoff の後に高速取得を使えませんでした"),
+    })
+    .await
+    .expect("即時取得に失敗しました")
+    .expect("高速経路で接続を取得できませんでした");
+    drop(fast_lease);
+
+    pool.close_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("プールの停止に失敗しました");
+}
+
+/// Direct Handoff で移転した接続の返却を close_with_timeout が待つことを確認する。
+#[tokio::test]
+async fn test_close_with_timeout_waits_for_direct_handoff_lease() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+    let mut waiting = Box::pin(pool.acquire());
+    poll_fn(|cx| {
+        assert!(
+            waiting.as_mut().poll(cx).is_pending(),
+            "枠がないのに接続を取得できました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(stat.waiting, 1, "待機中の取得試行数が一致しません");
+
+    // 待機者へ直接移転した接続を、返却せずに保持する。
+    drop(held);
+    let lease = poll_fn(|cx| match waiting.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending => panic!("貸出中の接続が待機者へ直接受け渡されませんでした"),
+    })
+    .await
+    .expect("待機していた接続の取得に失敗しました");
+
+    let mut closing = Box::pin(pool.close_with_timeout(Duration::from_secs(5)));
+    // 1 回目の poll で停止要求をマネージャへ送る。
+    poll_fn(|cx| {
+        assert!(
+            closing.as_mut().poll(cx).is_pending(),
+            "移転した接続が残っているのに停止が完了しました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    // マネージャに停止要求を処理させ、停止が貸出数の 0 を待つ状態にする。
+    let _ = pool.stat().await;
+    poll_fn(|cx| {
+        assert!(
+            closing.as_mut().poll(cx).is_pending(),
+            "移転した接続が残っているのに停止が完了しました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    // 移転した接続を返却すると停止が完了する。
+    drop(lease);
+    closing
+        .await
+        .expect("移転した接続の返却後の停止に失敗しました");
+}
+
+/// 待機者がキャンセルされても、返却された接続が失われないことを確認する。
+#[tokio::test]
+async fn test_canceled_waiter_does_not_lose_released_connection() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+    let mut waiting = Box::pin(pool.acquire());
+    poll_fn(|cx| {
+        assert!(
+            waiting.as_mut().poll(cx).is_pending(),
+            "枠がないのに接続を取得できました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(stat.waiting, 1, "待機中の取得試行数が一致しません");
+
+    // 待機者をキャンセルしてから接続を返却する。Direct Handoff の取り出し時に
+    // キャンセル済みの待機者は読み飛ばされ、接続はアイドルへ戻る。
+    drop(waiting);
+    drop(held);
+
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(
+        stat.waiting, 0,
+        "キャンセル済みの取得試行が待機キューに残っています"
+    );
+    assert_eq!(stat.active, 0, "貸出中の接続数が解放されていません");
+    assert_eq!(stat.total, 1, "返却された接続が失われました");
+    assert!(
+        stat.total <= stat.max_size,
+        "接続数が最大接続数を超えています"
+    );
+    assert_eq!(
+        stat.capacity_wait_total, 1,
+        "キャンセルされた待機者の枠待ちの回数が記録されていません"
+    );
+    assert!(
+        stat.capacity_wait_duration_total > Duration::ZERO,
+        "キャンセルされた待機者の枠待ち時間が記録されていません"
+    );
+
+    // 接続が失われていないことを、再取得と停止で確認する。
+    let pooled = pool
+        .acquire()
+        .await
+        .expect("キャンセル後の接続の取得に失敗しました");
+    assert!(pooled.connection().is_open(), "接続が開いていません");
+    drop(pooled);
+    // close_with_timeout が完了するためには、貸出数の会計が 0 に戻っている必要がある。
+    pool.close_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("プールの停止に失敗しました");
+}
+
 /// 待機者へは待機した順に接続が貸し出されることを確認する。
 ///
 /// このテストは通常の引き渡し順を確認するものであり、待機者を取り出してから
