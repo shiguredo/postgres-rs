@@ -32,6 +32,6 @@
 
 - 高速経路の可否判定を `IdleState` のメソッドに切り出し、`waiting == 0` かつ `dispatching == 0` のときだけ真になることを単体テストで検証すること
 - 生きた待機者を `PoolManager::pop_waiter` が取り出してから `dispatching` を減算するまでの間、`dispatching` が 1 以上であり続けることを単体テストで検証すること。`postgres/tests/test_pool.rs` の `#[tokio::test]` は既定で current_thread のため、`.await` を挟まないこのウィンドウを確率的にしか再現できず、回帰試験にならない
-- 待機者が存在する間は `PooledConnection::try_fast_release` と `Pool::try_fast_acquire` が高速経路を使わないこと
+- 待機者が存在する間は `Pool::try_fast_acquire` がアイドル接続を取得せず、`PooledConnection::try_fast_release` も返却した接続をアイドルキューへ入れないこと。待機者へ直接渡す経路 (0002 で導入する Direct Handoff) はこの条件に反しない
 - 待機者 2 人が FIFO 順に接続を取得することを `postgres/tests/test_pool.rs` の統合テストで確認すること
 - 既存の `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` のユニットテストがすべて通ること
