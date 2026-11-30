@@ -96,11 +96,11 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
 
 ## インストール
 
-crates.io には公開していません。GitHub のリポジトリを git 依存で指定し、`tag` には [Releases](https://github.com/shiguredo/postgres-rs/releases) のタグを指定してください。
+crates.io には公開していません。リリースまでは `develop` ブランチを git 依存で指定してください。リリース後は `tag` に [Releases](https://github.com/shiguredo/postgres-rs/releases) のタグを指定できます。
 
 ```toml
 [dependencies]
-shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
+shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", branch = "develop" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -644,7 +644,7 @@ let config = PoolConfig::default().with_after_connect(|conn| {
 [Agent Skills](https://agentskills.io/) 形式のスキルを同梱しています。`gh skill install` コマンドで対応する AI エージェント (Claude Code、Cursor、GitHub Copilot、Gemini CLI など) にインストールでき、エージェントがこのライブラリの API と使い方を理解した上で支援できるようになります。
 
 ```bash
-gh skill install shiguredo/postgres-rs shiguredo-postgres
+gh skill install shiguredo/postgres-rs shiguredo-tokio-postgres
 ```
 
 スキルの内容は [`skills/shiguredo-tokio-postgres/SKILL.md`](skills/shiguredo-tokio-postgres/SKILL.md) を参照してください。

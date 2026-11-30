@@ -23,11 +23,11 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 - 最小 Rust バージョン: 1.95
 - ライセンス: Apache-2.0
 - 動作を確認している PostgreSQL: 16 / 17 / 18 / 19
-- 配布: crates.io には公開していない。git 依存で使う
+- 配布: crates.io には公開していない。リリースまでは `develop` ブランチを git 依存で指定する
 
 ```toml
 [dependencies]
-shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
+shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", branch = "develop" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
