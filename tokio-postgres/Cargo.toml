@@ -36,3 +36,6 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 shiguredo_container = "2026.1"
 # テスト時の tracing ログ出力
 tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

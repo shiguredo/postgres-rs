@@ -3,6 +3,11 @@
 
 //! PostgreSQL 統合テスト用のヘルパー。
 
+#![expect(
+    clippy::panic,
+    reason = "テスト用コンテナの起動と接続の失敗はテストの失敗として扱う"
+)]
+
 use shiguredo_container::core::IntoContainerPort;
 use shiguredo_container::core::wait::LogWaitStrategy;
 use shiguredo_container::{

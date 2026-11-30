@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
 
         // サーバー最初のメッセージの処理。
         // 任意入力の nonce がクライアント nonce で始まることはないため、
-        // 高コストな PBKDF2 (イテレーション数上限 10,000,000) は実行されない。
+        // 高コストな PBKDF2 (イテレーション数上限 600,000) は実行されない。
         let mut client = ScramClient::new().expect("nonce の生成に成功しました");
         let _ = client.handle_server_first(s, data);
     }

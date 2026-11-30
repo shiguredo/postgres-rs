@@ -16,3 +16,6 @@ base64ct = { workspace = true }
 noprop = { workspace = true }
 # Sans I/O な PostgreSQL プロトコル実装
 shiguredo_postgres = { path = "../postgres" }
+
+[lints]
+workspace = true

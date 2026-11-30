@@ -105,6 +105,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
 - Rust 1.95 以降が必要です
+- 対応 OS は Linux / macOS などの Unix 系 OS です。Windows には対応していません
 - 以下の例の `#[tokio::main]` は、tokio の `macros` と `rt-multi-thread` を使います
 - TLS と暗号処理には rustls と aws-lc-rs を使うため、OpenSSL は不要です
 
@@ -481,6 +482,7 @@ async fn main() {
 
 - TLS の接続に失敗しても、平文には切り替えません
 - 秘密鍵は PEM または DER の PKCS#8、PKCS#1 (RSA)、SEC1 (EC) を受け付けます。暗号化された鍵には対応しません
+- 秘密鍵のファイルは、所有者だけが読める通常ファイル (例: `0600`) にしてください。group または other に読み取り権限がある場合と、シンボリックリンクの場合は接続前に拒否します
 
 ### OAuth 認証
 
@@ -559,11 +561,14 @@ async fn main() {
 
 ### コネクションプール
 
-既定の `RecyclingMethod::Fast` は未完了のトランザクションをロールバックするだけで、
-`SET`、一時テーブル、`LISTEN` などのセッション状態は次の利用者に持ち越されます。
-状態を残したくない場合は `RecyclingMethod::Clean` を指定してください。
-`Clean` は `DISCARD ALL` を実行するため、プリペアドステートメントは無効になります。
-`try_acquire` は待機せず、アイドル状態が長い接続でも生存確認 (`ping`) を行いません。
+既定の `RecyclingMethod::Clean` は返却のたびに `DISCARD ALL` を実行し、
+`SET`、一時テーブル、`LISTEN` などのセッション状態を次の利用者に持ち越しません。
+`DISCARD ALL` はプリペアドステートメントも無効にします。
+性能を優先し、セッション状態を利用者間で共有してよい場合だけ
+`RecyclingMethod::Fast` を明示してください。`Fast` は未完了のトランザクションをロールバックするだけで、
+セッション状態は次の利用者に残ります。
+`try_acquire` は最大接続数の空きを待たず、アイドル状態が長い接続でも生存確認 (`ping`) を行いません。
+ただし、マネージャへの問い合わせと `on_acquire` の実行は待ちます。
 生存確認を含めて接続を取得する場合は `acquire` を使うか、`on_acquire` を設定してください。
 設計上の保証と pgxpool / tokio-postgres との比較は
 [`docs/pool-design.md`](docs/pool-design.md) を参照してください。

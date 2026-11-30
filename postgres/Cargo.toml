@@ -18,3 +18,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # テスト時の tracing ログ出力
 tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

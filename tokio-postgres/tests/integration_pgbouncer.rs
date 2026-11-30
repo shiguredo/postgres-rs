@@ -8,6 +8,8 @@
 //! ParameterStatus で返す (src/varcache.c の varcache_set と src/proto.c の welcome_client)。
 //! transaction モードでは、サーバーを切り替えるたびにクライアントの設定を SET で送り直す。
 
+#![expect(clippy::panic, reason = "テストの前提が崩れた場合はテストを失敗させる")]
+
 // このテストバイナリでは一部のヘルパーだけを使うため、
 // 残りのヘルパーが未使用になることを想定する。
 #[expect(dead_code)]

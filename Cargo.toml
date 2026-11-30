@@ -20,3 +20,10 @@ noprop = "0.2"
 tracing = "0.1"
 # テスト時の tracing ログ出力
 tracing-subscriber = "0.3"
+
+[workspace.lints.clippy]
+panic = "deny"
+# パニックは実装バグとして扱い、ライブラリコードでは許可しない。
+# 不変条件の表明には expect を使う (shiguredo-rust の規約)。
+# テスト関数と #[cfg(test)] 内の unwrap / panic は clippy.toml で許可する。
+unwrap_used = "deny"

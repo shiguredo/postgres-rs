@@ -23,6 +23,7 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 - 最小 Rust バージョン: 1.95
 - ライセンス: Apache-2.0
 - 動作を確認している PostgreSQL: 16 / 17 / 18 / 19
+- 対応 OS: Linux / macOS などの Unix 系 OS (Windows は非対応)
 - 配布: crates.io には公開していない。リリースまでは `develop` ブランチを git 依存で指定する
 
 ```toml
@@ -84,6 +85,8 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `oauth_token` | `None` | OAUTHBEARER で送るアクセストークン。`verify-full` でのみ使える |
 | `max_message_size` | 64 MiB | 受信を許す 1 メッセージの最大サイズ |
 | `statement_cache_capacity` | `128` | 自動準備する文のキャッシュの上限。`0` はキャッシュしない |
+| `max_notice_queue` | `1024` | 保持する NOTICE の上限。超えた場合は古いものから捨てる |
+| `max_notification_queue` | `4096` | 保持する非同期通知の上限。超えた場合は古いものから捨てる |
 
 接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒) / `allow_insecure_remote` (`true` / `false`)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`channel_binding`、`target_session_attrs`、`hostaddr` など) はエラーになる。
 
@@ -113,6 +116,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `prepare(sql)` / `prepare_typed(sql, oids)` | 文を準備して `PreparedStatement` を返す |
 | `execute_prepared(&stmt, args, unbuffered)` / `deallocate(&stmt)` | 準備した文を実行・解放する |
 | `next_row()` | `unbuffered = true` で始めたクエリの次の行を `Option<Row>` で返す |
+| `next_row_with_timeout(d)` | `next_row` にタイムアウトを付け、超えたらサーバーへキャンセルを送る |
 | `finish_rows()` | 読み残しの行を破棄して接続を同期する |
 | `result()` / `result_mut()` | 直前のクエリの結果 (`QueryResult`: `fields`、`rows`、`affected_rows`、`tag`) |
 | `begin()` / `begin_with(TxOptions)` | トランザクションを開始する |
@@ -181,10 +185,10 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | メソッド | 説明 |
 | --- | --- |
 | `acquire()` / `acquire_with_timeout(d)` | 接続を借りる (`PooledConnection`)。`drop` で返却する |
-| `try_acquire()` | アイドル接続があれば借りる。待たず、新しい接続も作らない。アイドルが長い接続でも ping しない |
+| `try_acquire()` | アイドル接続があれば借りる。最大接続数の空きは待たず、新しい接続も作らない。マネージャへの問い合わせと `on_acquire` は待つ。アイドルが長い接続でも ping しない |
 | `stat()` | `PoolStat` (接続数の内訳、取得の待ち時間、破棄の理由の内訳など) |
-| `reset()` | すべての接続を破棄して作り直す。貸出中の接続は返却時に破棄する |
-| `close()` / `close_with_timeout(d)` | プールを止める。後者は貸出中の接続の返却まで待つ |
+| `reset()` | アイドル接続を破棄し、貸出中の接続は返却時に破棄する。新しい接続は次の取得で確立する |
+| `close()` / `close_with_timeout(d)` | プールを止める。後者は停止処理と貸出中の接続の返却の両方にタイムアウトを適用する |
 
 `PooledConnection` は `connection()` / `connection_mut()` で `Connection` を参照し、`discard()` で返却せずに破棄する。
 
@@ -198,10 +202,12 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `acquire_timeout` | 30 秒 | `acquire` のタイムアウト |
 | `health_check_interval` | 30 秒 | アイドル接続の点検と補充の間隔 |
 | `ping_timeout` | 5 秒 | 生存確認のタイムアウト。`0` は無制限 |
-| `recycling` | `RecyclingMethod::Fast` | 返却時の後始末 |
+| `recycling` | `RecyclingMethod::Clean` | 返却時の後始末 |
 | `before_connect` / `connector` / `after_connect` / `on_acquire` / `after_release` / `on_release` / `before_close` | `None` | 接続のライフサイクルのフック |
 
-- `RecyclingMethod::Fast` はトランザクションをロールバックするだけで、`SET`、一時テーブル、`LISTEN` などのセッション状態は次の利用者に残る。`Clean` は `DISCARD ALL` を実行し、プリペアドステートメントも無効にする。`Custom(hook)` は独自の後始末を行う
+- `RecyclingMethod::Clean` は `DISCARD ALL` を実行し、`SET`、一時テーブル、`LISTEN` などのセッション状態を次の利用者に残さない。プリペアドステートメントも無効になる。`Fast` はトランザクションをロールバックするだけで、セッション状態は次の利用者に残る。`Custom(hook)` は独自の後始末を行う
+- `after_connect` と `connector` には `connect_timeout` を適用する。`before_connect` は同期フックのため、呼び出し側で短時間に保つこと
+- `CancelToken::cancel()` は接続の確立からサーバーの切断までに `connect_timeout` を適用する
 - 非同期フックは `with_after_connect` / `with_on_acquire` / `with_after_release` / `with_connector` で設定する。フックがエラーを返した接続は破棄する。`on_acquire` がエラーを返すと別の接続で取得をやり直す
 
 ```rust
@@ -244,7 +250,7 @@ async fn main() {
 
 | variant | 内容 |
 | --- | --- |
-| `DatabaseError` / `DataError` / `OperationalError` / `IntegrityError` / `InternalError` / `ProgrammingError` / `NotSupportedError` | サーバーのエラー応答。SQLSTATE のクラスで分ける (`23` は `IntegrityError` など) |
+| `DatabaseError` / `DataError` / `OperationalError` / `IntegrityError` / `TransactionRollbackError` / `InternalError` / `ProgrammingError` / `NotSupportedError` | サーバーのエラー応答。SQLSTATE のクラスで分ける (`23` は `IntegrityError`、`40` は `TransactionRollbackError` など) |
 | `OperationalError` / `InternalError` / `NotSupportedError` | クライアント側でも使う。接続や TLS の失敗は `OperationalError`、対応しない指定 (`TLSv1.1` など) は `NotSupportedError` になる |
 | `InterfaceError { message }` | 引数や設定の誤り、プロトコルの誤用など、呼び出し側に原因があるクライアント側のエラー |
 
@@ -301,6 +307,10 @@ async fn main() {
 - `execute` がキャッシュした文がスキーマの変更で無効になった場合、接続が同期済みでトランザクションの外であれば一度だけ準備し直す
 - `PreparedStatement` は準備した接続でだけ実行できる。プールの `Clean` では返却時に無効になる
 - フックは `Arc` で共有され、複数のタスクから同時に呼ばれる
+- `query_all` と `result()` は結果全体をメモリに保持する。`max_message_size` は 1 メッセージの上限であり、結果全体の量は制限しない。大きな結果は `unbuffered = true` か `copy_out` を使う
+- NOTICE と非同期通知のキューは `max_notice_queue` / `max_notification_queue` で上限を設け、超えた場合は古いものから捨てる
+- 対応 OS は Linux / macOS などの Unix 系 OS である。Windows は非対応である
+- `sslkey` のファイルは、所有者だけが読める通常ファイル (例: `0600`) にする。group または other に読み取り権限がある場合と、シンボリックリンクの場合は接続前に拒否する
 
 ## 対応しない機能
 
