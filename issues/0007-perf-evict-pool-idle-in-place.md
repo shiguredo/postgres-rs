@@ -1,7 +1,7 @@
 # PoolManager::evict_idle をインプレース選別に変更する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -37,3 +37,9 @@
 - 点検 1 回あたりの `Instant::now` が 1 回であること (0004 の `now` 受け取りによる。コードで確認する)
 - 寿命切れ・アイドル期限切れ・点検の既存テストがすべて通ること
 - ヒープ割り当て回数をテストで測らない。グローバルアロケータによる計測は本 issue の範囲外とし、破棄対象がない場合に確保を行わないことをコード上で確認する
+
+## 解決方法
+
+- `IdleState` に `take_unhealthy_idle` を追加し、`PoolShared::lock_idle` のロック下でアイドル接続をインプレース選別して、破棄対象だけを取り出すようにした
+- `PoolManager::evict_idle` は点検開始時に `now` を 1 回だけ取得し、ロックを解放してから取り出した接続を破棄する。健全な接続はその場に残るため、点検中にキューが空にならず、順序も保たれる
+- `postgres/tests/test_pool.rs` に、破棄対象がない場合と寿命切れを破棄する場合の順序を `backend_process_id` で確認するテストを追加した
