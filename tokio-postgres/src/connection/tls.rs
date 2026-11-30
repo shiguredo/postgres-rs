@@ -75,6 +75,7 @@ pub(super) async fn build_tls_config(options: &ConnectOptions) -> Result<ClientC
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::operational(format!("Failed to parse client cert file: {}", e)))?;
 
+        check_private_key_permissions(key_path).await?;
         let key_file = tokio::fs::read(key_path)
             .await
             .map_err(|e| Error::operational(format!("Failed to read client key file: {}", e)))?;
@@ -89,6 +90,36 @@ pub(super) async fn build_tls_config(options: &ConnectOptions) -> Result<ClientC
     // 無効にした場合は送らない。rustls は IP アドレスの接続先には SNI を送らない。
     config.enable_sni = options.ssl_sni;
     Ok(config)
+}
+
+/// クライアント秘密鍵のファイル種別と権限を確認する。
+///
+/// libpq は group または other に読み取り権限がある鍵を拒否する。
+/// シンボリックリンクをたどらず、通常ファイルであることも確認する。
+#[cfg(unix)]
+async fn check_private_key_permissions(path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|error| {
+        Error::operational(format!("Failed to inspect client key file: {error}"))
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(Error::operational(
+            "Client key file must be a regular file, not a symbolic link",
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(Error::operational(
+            "Client key file must not be accessible by group or others",
+        ));
+    }
+    Ok(())
+}
+
+/// Unix 以外では秘密鍵の権限を検査しない。
+#[cfg(not(unix))]
+async fn check_private_key_permissions(_path: &str) -> Result<()> {
+    Ok(())
 }
 
 /// 接続設定の最小と最大の範囲に入る TLS のバージョンを返す。
@@ -693,5 +724,34 @@ mod tests {
                 "{label} でサーバーに届いた SNI が異なります"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_client_key_permissions_are_checked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "pg-rs-tls-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path_text = path.to_str().expect("一時ファイルのパスが UTF-8 です");
+        std::fs::write(&path, b"key").expect("一時ファイルを書き込めません");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("一時ファイルの権限を設定できません");
+        assert!(
+            check_private_key_permissions(path_text).await.is_err(),
+            "group と other が読める鍵を受理しました"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("一時ファイルの権限を設定できません");
+        check_private_key_permissions(path_text)
+            .await
+            .expect("所有者だけが読める鍵を拒否しました");
+        std::fs::remove_file(&path).expect("一時ファイルを削除できません");
     }
 }

@@ -39,9 +39,8 @@ const WRITE_COALESCE_LIMIT: usize = 64 * 1024;
 
 /// 1 回の read で受け取る最大バイト数。
 ///
-/// shiguredo/lean の postgres-rs/Framing.lean にある chunkInvariant は、
-/// 任意の分割で読み取った場合も連結したバイト列を一括で走査した場合と
-/// 同じフレーム列になることを示す。
+/// 任意の分割で読み取った場合も、連結したバイト列を一括で走査した場合と
+/// 同じフレーム列になる。
 /// つまりこの値はプロトコルの正しさに影響せず、性能だけのパラメータである。
 const READ_BUFFER_SIZE: usize = 4 * 1024;
 
@@ -113,12 +112,23 @@ enum CancelTarget {
 /// トークンは [`Connection::cancel_token`] で作る。
 /// 接続が閉じた後にキャンセルしても、サーバーは対象のバックエンドを
 /// 見つけられないため何も起きない。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CancelToken {
     options: ConnectOptions,
     target: CancelTarget,
     process_id: u32,
     secret_key: u32,
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // キャンセル鍵はバックエンドを操作できる秘密であるため、出力に含めない。
+        formatter
+            .debug_struct("CancelToken")
+            .field("target", &self.target)
+            .field("process_id", &self.process_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CancelToken {
@@ -127,7 +137,15 @@ impl CancelToken {
     /// 元の接続と同じピアへ接続し、同じ TLS の設定でハンドシェイクする。
     /// 平文への降格は行わない。
     /// サーバーが接続を閉じるまで待ち、応答本文が届いた場合はエラーを返す。
+    /// 接続の確立からサーバーの切断までに `connect_timeout` を適用する。
     pub async fn cancel(&self) -> Result<()> {
+        tokio::time::timeout(self.options.connect_timeout, self.cancel_inner())
+            .await
+            .map_err(|_| Error::operational("Timed out sending the cancel request"))?
+    }
+
+    /// `cancel` の本体。全体のタイムアウトは呼び出し側で適用する。
+    async fn cancel_inner(&self) -> Result<()> {
         fn io_error(error: io::Error) -> Error {
             Error::operational(format!("Cancel request transport failed: {error}"))
         }
@@ -159,10 +177,17 @@ impl CancelToken {
         stream.flush().await.map_err(io_error)?;
         // キャンセル専用接続に応答の本文はない。EOF は処理済みを表すが、
         // 対象クエリにキャンセルが効いたかまでは分からない。
-        if stream.read(&mut [0]).await.map_err(io_error)? != 0 {
-            return Err(Error::operational(
-                "Unexpected response to the cancel request",
-            ));
+        // rustls は close_notify なしの EOF を UnexpectedEof にするため、
+        // どちらもサーバーが接続を閉じたものとして扱う。
+        match stream.read(&mut [0]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(io_error(error)),
+            Ok(_) => {
+                return Err(Error::operational(
+                    "Unexpected response to the cancel request",
+                ));
+            }
         }
         Ok(())
     }
@@ -343,7 +368,7 @@ impl Connection {
                     if oauth_retries > Self::MAX_OAUTH_RETRIES {
                         return Err(Error::operational(format!(
                             "OAuth authentication failed after {} attempts",
-                            Self::MAX_OAUTH_RETRIES
+                            Self::MAX_OAUTH_RETRIES + 1
                         )));
                     }
                     let provider = token_provider.as_deref_mut().ok_or_else(|| {
@@ -435,7 +460,7 @@ impl Connection {
     /// 積むため、そのまま書くと 1 クエリで 4 回の write が発生する。
     /// 小さなメッセージは 1 回の write にまとめ、システムコールを減らす。
     /// フレームの境界はバイト列に埋め込まれているため、書き込みの分割・結合は
-    /// 受信側の走査結果を変えない (shiguredo/lean の Framing.lean の chunkInvariant)。
+    /// 受信側の走査結果を変えない。
     async fn pump_write(&mut self) -> Result<()> {
         let Some(first) = self.inner.pop_send_queue() else {
             self.flush().await?;
@@ -1228,6 +1253,22 @@ impl Connection {
         Ok(Some(crate::row::Row::new(self.stream_fields()?, values)))
     }
 
+    /// タイムアウト付きで次の行を取得する。
+    ///
+    /// `unbuffered = true` のクエリで行を読み続ける場合、[`Connection::next_row`]
+    /// 自体はタイムアウトを持たない。ここでは行の取得に上限を設け、
+    /// 超えた場合はサーバーへキャンセルを送って接続を回復させる。
+    /// 回復できなかった場合は接続を閉じる。
+    pub async fn next_row_with_timeout(
+        &mut self,
+        timeout_duration: Duration,
+    ) -> Result<Option<crate::row::Row>> {
+        match timeout(timeout_duration, self.next_row()).await {
+            Ok(result) => result,
+            Err(_) => Err(self.handle_query_timeout(timeout_duration).await),
+        }
+    }
+
     /// 逐次取得している結果セットの列情報を返す。
     ///
     /// 読んだ行の結果セットは接続が保持しているため、最初の行でその列情報を共有用に作る。
@@ -1400,8 +1441,15 @@ impl Connection {
             let canceled = self
                 .read_until(InnerConnection::drain_canceled_request)
                 .await?;
-            if !canceled || !self.saw_ready() {
+            if !self.saw_ready() {
                 return Err(Error::operational("Query cancellation was not confirmed"));
+            }
+            if !canceled {
+                // キャンセル要求が届く前にクエリが完了した。同期は確認できているため、
+                // 接続は再利用できる。呼び出し側にはキャンセル未確認としてエラーを返す。
+                return Err(Error::operational(
+                    "Query completed before cancellation was confirmed",
+                ));
             }
             Ok(())
         };
@@ -1411,7 +1459,7 @@ impl Connection {
                 "Timed out recovering after cancel request",
             )),
         };
-        if result.is_ok() {
+        if result.is_ok() || (self.saw_ready() && !self.inner.is_busy()) {
             self.phase = WirePhase::Idle;
         } else {
             self.force_close();
@@ -1663,23 +1711,6 @@ fn configure_tcp(stream: &TcpStream, options: &ConnectOptions) -> Result<()> {
 /// キープアライブの調整値を組み立てる。
 fn tcp_keepalive(options: &ConnectOptions) -> Result<socket2::TcpKeepalive> {
     let mut keepalive = socket2::TcpKeepalive::new();
-    // Windows は無通信時間と再送間隔を SIO_KEEPALIVE_VALS でまとめて設定するため、
-    // 片方だけを指定した場合はもう片方を libpq の pqSetKeepalivesWin32 と同じ既定値
-    // (2 時間と 1 秒) で補う。
-    #[cfg(windows)]
-    let (idle, interval) = (
-        Some(
-            options
-                .keepalives_idle
-                .unwrap_or(Duration::from_secs(2 * 60 * 60)),
-        ),
-        Some(
-            options
-                .keepalives_interval
-                .unwrap_or(Duration::from_secs(1)),
-        ),
-    );
-    #[cfg(not(windows))]
     let (idle, interval) = (options.keepalives_idle, options.keepalives_interval);
     if let Some(idle) = idle {
         keepalive = with_keepalive_time(keepalive, idle)?;
