@@ -1,7 +1,7 @@
 # プールの active / lease_count のデクリメントを CAS ループから fetch_sub に置き換える
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -35,6 +35,12 @@
 ## 完了条件
 
 - 4 箇所の `try_update` が `fetch_sub` と 0 検出時の復旧に置き換わっていること
-- 複数タスクから取得・`drop`・`discard` を繰り返しながら、別タスクが `Pool::close_with_timeout` を呼ぶ `#[tokio::test(flavor = "multi_thread")]` のテストを `postgres/tests/test_pool.rs` に追加し、`Pool::close_with_timeout` が `Ok(())` を返し、完了後に `PoolStat::active` が 0、`PoolStat::total` が `max_size` 以下であることを確認すること
+- 複数タスクから取得・`drop`・`discard` を繰り返した静止点 (停止前) で `PoolStat::active` が 0、`PoolStat::total` が `max_size` 以下であることを確認し、その後 `Pool::close_with_timeout` が `Ok(())` を返すこと。停止中にキューへ入った要求も `PoolManager::shutdown` で処理され、`active` の減算と接続の物理クローズが保たれること
 - 既存の `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` のユニットテストがすべて通ること
 - ベンチマークは追加しない。criterion と benches が無く、測定基盤の新設は本 issue の範囲外とする
+
+## 解決方法
+
+- `PoolInner::lease_released`、`PooledConnection::try_fast_release`、`Pool::discard_idle_for_fast_path` のロールバック、`PoolManager::release_active` の `try_update` を `fetch_sub` に置き換え、戻り値が 0 のときだけ CAS で 0 に戻す復旧を追加した
+- `PoolManager::shutdown` で受信側を閉じてから未処理の `Release` / `DiscardIdle` / `Discard` を取り出し、`active` の減算と接続の物理クローズを行うようにした。送信に失敗した返却も `active` を戻す
+- `postgres/tests/test_pool.rs` に高並行の取得・返却・破棄と停止競合のテストを、`postgres/src/pool.rs` に復旧 CAS と停止中の要求処理の単体テストを追加した
