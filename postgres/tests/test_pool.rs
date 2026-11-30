@@ -2025,3 +2025,131 @@ mod fast_acquire_path {
         pool.close().await.expect("プールの停止に失敗しました");
     }
 }
+
+/// 破棄対象がない点検の前後で、アイドル接続の順序が変わらないことを確認する。
+#[tokio::test]
+async fn test_evict_idle_keeps_healthy_connections_in_order() {
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 3,
+            min_idle: 0,
+            max_idle_time: Duration::from_secs(60),
+            max_lifetime: Duration::from_secs(60),
+            health_check_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 3 本を同時に保持してから、作成順に返却する。
+    let first = pool.acquire().await.expect("接続の取得に失敗しました");
+    let second = pool.acquire().await.expect("接続の取得に失敗しました");
+    let third = pool.acquire().await.expect("接続の取得に失敗しました");
+    let first_id = first.backend_process_id();
+    let second_id = second.backend_process_id();
+    let third_id = third.backend_process_id();
+    drop(first);
+    drop(second);
+    drop(third);
+
+    // 点検を複数回またいでも順序は変わらない。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let newest = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        newest.backend_process_id(),
+        third_id,
+        "末尾の接続が先に貸し出されませんでした"
+    );
+    let middle = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        middle.backend_process_id(),
+        second_id,
+        "中央の接続の順序が変わりました"
+    );
+    let oldest = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        oldest.backend_process_id(),
+        first_id,
+        "先頭の接続の順序が変わりました"
+    );
+    drop(newest);
+    drop(middle);
+    drop(oldest);
+    pool.close().await.expect("プールの停止に失敗しました");
+}
+
+/// 寿命切れのアイドル接続を点検で破棄しても、残りの順序が保たれることを確認する。
+#[tokio::test]
+async fn test_evict_idle_removes_expired_connection_and_keeps_order() {
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 3,
+            min_idle: 0,
+            max_idle_time: Duration::from_secs(60),
+            max_lifetime: Duration::from_secs(3),
+            health_check_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 400ms 間隔で 3 本を作成し、保持したままにする。1 本目の作成は取得の
+    // 復帰より前なので、取得後の時刻を基準にすると 1 本目の年齢は経過時間以上になる。
+    let first = pool.acquire().await.expect("接続の取得に失敗しました");
+    let started = tokio::time::Instant::now();
+    tokio::time::sleep_until(started + Duration::from_millis(400)).await;
+    let second = pool.acquire().await.expect("接続の取得に失敗しました");
+    tokio::time::sleep_until(started + Duration::from_millis(800)).await;
+    let third = pool.acquire().await.expect("接続の取得に失敗しました");
+    let first_id = first.backend_process_id();
+    let second_id = second.backend_process_id();
+    let third_id = third.backend_process_id();
+    assert_ne!(
+        first_id, second_id,
+        "別々に取得した接続が同じバックエンドでした"
+    );
+
+    // 3 本目、1 本目、2 本目の順に返却する。返却順 (idle_since) では末尾が
+    // 最も新しく先頭が最も古い。寿命切れになる 1 本目を末尾以外の位置に
+    // 置き、削除後の詰め直しを検証できるようにする。
+    drop(third);
+    drop(first);
+    drop(second);
+
+    // 1 本目だけが寿命切れになる時刻まで待つ。
+    tokio::time::sleep_until(started + Duration::from_millis(3050)).await;
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        if stat.discarded.lifetime_expired >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "寿命切れのアイドル接続が点検で破棄されませんでした"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 寿命切れの 1 本目は消え、2 本目、3 本目の順で貸し出される。
+    let middle = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        middle.backend_process_id(),
+        second_id,
+        "寿命切れの破棄後の順序が変わりました"
+    );
+    let newest = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        newest.backend_process_id(),
+        third_id,
+        "残った接続の順序が変わりました"
+    );
+    drop(middle);
+    drop(newest);
+    pool.close().await.expect("プールの停止に失敗しました");
+}

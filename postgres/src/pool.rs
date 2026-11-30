@@ -461,6 +461,32 @@ impl IdleState {
         self.waiting
     }
 
+    /// アイドル接続をその場で選別し、検査に失敗した接続だけを取り出す。
+    ///
+    /// 健全な接続は元の位置に残るため、「先頭が最も古く、末尾が最も新しい」
+    /// 順序は保たれる。破棄対象がない場合は `Vec::new()` だけでヒープ割り当てを
+    /// 行わない。取り出した接続の破棄は、ロックを解放してから呼び出し側が行う。
+    fn take_unhealthy_idle(
+        &mut self,
+        mut check: impl FnMut(&ManagedConnection) -> std::result::Result<(), DiscardReason>,
+    ) -> Vec<(ManagedConnection, DiscardReason)> {
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.connections.len() {
+            match check(&self.connections[index]) {
+                Ok(()) => index += 1,
+                Err(reason) => {
+                    let conn = self
+                        .connections
+                        .remove(index)
+                        .expect("index must point at an existing idle connection");
+                    removed.push((conn, reason));
+                }
+            }
+        }
+        removed
+    }
+
     /// 待機キューを空にし、待機者をすべて取り出す。
     fn take_all_waiters(&mut self) -> Vec<Waiter> {
         self.waiting = 0;
@@ -2139,23 +2165,19 @@ impl PoolManager {
 
     /// アイドル接続の点検を行う。
     fn evict_idle(&mut self) {
-        let connections = {
-            let mut idle = self.shared.lock_idle();
-            std::mem::take(&mut idle.connections)
-        };
         // 点検はこの同期区間で完結するため、時刻は 1 回だけ取る。
         let now = Instant::now();
-        let mut kept = VecDeque::with_capacity(connections.len());
-        for conn in connections {
-            match conn.check_idle(self.generation, self.config.max_idle_time, now) {
-                Ok(()) => kept.push_back(conn),
-                Err(reason) => self.discard_connection(conn, reason),
-            }
-        }
-        // 点検中に高速経路が追加した新しい接続より前に、古い接続を戻す。
-        let mut idle = self.shared.lock_idle();
-        for conn in kept.into_iter().rev() {
-            idle.connections.push_front(conn);
+        let generation = self.generation;
+        let max_idle_time = self.config.max_idle_time;
+        let removed = {
+            let mut idle = self.shared.lock_idle();
+            // ロックを保持したまま選別し、破棄対象だけを外へ出す。健全な接続は
+            // その場に残るため、点検中にアイドルキューが空になることはない。
+            idle.take_unhealthy_idle(|conn| conn.check_idle(generation, max_idle_time, now))
+        };
+        // 破棄は `&mut self` を使うため、ロックを解放してから行う。
+        for (conn, reason) in removed {
+            self.discard_connection(conn, reason);
         }
     }
 
