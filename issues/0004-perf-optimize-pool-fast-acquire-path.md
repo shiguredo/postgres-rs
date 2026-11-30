@@ -1,7 +1,7 @@
 # プール高速取得経路の時刻取得・重複検査・フォールバックを削減する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -29,16 +29,23 @@
 - `Pool::try_fast_acquire` は、キューから取り出した接続の検査に失敗したら `PoolRequest::DiscardIdle` に回し、次の健全な接続が見つかるまでループする。各回でロックを取り直し、待機者のガードを確認してから取り出す
 - `Pool::acquire_with_timeout` の入口で `started` を 1 回取り、`IdleState` のロック下で末尾 (LIFO の最新) の `idle_since` を確認する。待機者なし・`dispatching == 0`・アイドルあり・末尾の `idle_since` が `PING_AFTER_IDLE` 未満・`on_acquire` 未設定なら、`tokio::time::timeout` を構築せずに末尾の 1 本だけを貸出対象として取得を試みる。末尾が検査に失敗した場合は破棄して通常の timeout 経路へ進み、通常経路の `Pool::try_fast_acquire` がループする。同期経路が返す接続は必ず末尾の 1 本であり、`idle_since` が `PING_AFTER_IDLE` 以上の接続を ping せずに返すことはない
 - 同期経路で取得した場合も `PoolStat::acquired_total` と `PoolStat::acquire_duration_total` を `Pool::acquire_with_retry` と同じ規則で加算する
-- `acquire_timeout == 0` は「待機しない。同期的に完了できる取得だけを許す」と定義する。現行の `tokio::time::timeout(0, ...)` と同じ挙動であり、挙動を変えない
+- `acquire_timeout == 0` は「待機しない。同期的に完了できる取得だけを許す」と定義する。`try_fast_acquire` のループにより、期限切れの末尾を捨てて健全な接続を同期的に返せる場合は成功する
 
 ## 完了条件
 
 - 最速経路 (待機者なし、`dispatching == 0`、アイドルあり、`idle_since` が `PING_AFTER_IDLE` 未満、`on_acquire` 未設定) の取得 1 回と返却 1 回で、`Instant::now` / `elapsed` の呼び出しが 9 回から 4 回以下になること。対象は `Pool::acquire_with_timeout`、`Pool::acquire_with_retry`、`Pool::try_fast_acquire`、`Pool::make_fast_lease`、`ManagedConnection::check`、`ManagedConnection::check_idle`、`PooledConnection::try_fast_release` とし、コード上で列挙して確認する
 - `Pool::try_fast_acquire` の直後の `Pool::check_lease` による再検査がなくなり、代わりに `closed` と `generation` の読み直しが `Pool::make_fast_lease` に残っていること
 - ループの各回で `waiting == 0` かつ `dispatching == 0` を同一ロック下で確認し、待機者を追い越さないこと
-- `max_size = 2`、`min_idle = 0`、`max_lifetime = 2s`、`health_check_interval = 10s` とし、1 本目を作成して 500ms 待ってから 2 本目を作成する。1 本目の作成から 1.5s の時点で 2 本目を先に、1 本目を後に返却する (返却時点の年齢は 1 本目 1.5s、2 本目 1.0s でいずれも寿命内)。その後、1 本目の作成から 2.1s 経過した時点 (2 本目の作成から 1.6s、`idle_since` は 0.6s) で取得し、末尾の寿命切れの 1 本目を捨てて 2 本目を返すこと。この取得はマネージャタスクを poll しない同じタスクで Future を poll して `Ready` になり、フォールバックした場合の `Pool::request_connection` の `reply_rx.await` による `Pending` と区別できること
+- `max_size = 2`、`min_idle = 0`、`max_lifetime = 3s`、`health_check_interval = 10s` とし、1 本目を作成して 400ms 待ってから 2 本目を作成する。1 本目の作成から 2.45s の時点で 2 本目を先に、1 本目を後に返却する (返却時点の年齢は 1 本目 2.45s、2 本目 2.05s でいずれも寿命内)。その後、1 本目の作成から 3.05s 経過した時点 (2 本目の作成から 2.65s、`idle_since` は 0.6s) で取得し、末尾の寿命切れの 1 本目を捨てて 2 本目を返すこと。この取得はマネージャタスクを poll しない同じタスクで Future を poll して `Ready` になり、フォールバックした場合の `Pool::request_connection` の `reply_rx.await` による `Pending` と区別できること
 - ループの失敗分岐: 同じ配置で `PoolConfig::with_on_acquire` に何もしないフックを設定して同期経路を無効化し、通常経路の `Pool::try_fast_acquire` が末尾の寿命切れの 1 本目を `PoolRequest::DiscardIdle` に回してから 2 本目を返すこと。この取得もマネージャタスクを poll しない同じタスクで Future を poll して `Ready` になること
 - `acquire_timeout = 0` で待機せず、同期的に完了できる取得だけが成功すること
 - `PoolStat::acquired_total` と `PoolStat::acquire_duration_total` が高速経路の成功時にも加算されること
 - 寿命切れ・アイドル期限切れ・リセット・停止・タイムアウトに関する既存および新規テストがすべて通ること
 - ベンチマークは追加しない。criterion と benches が無く、測定基盤の新設は本 issue の範囲外とする
+
+## 解決方法
+
+- `ManagedConnection::check` と `check_idle` が単一の `now` を受け取り、`.await` を挟んだ後の再検査では取り直すようにした
+- 高速取得を、検査に失敗した接続を捨てて次の健全な接続を試すループにし、末尾で `closed` と `generation` を読み直したうえで重複する `check_lease` を省略した
+- `tokio::time::timeout` を構築せずに完了できる同期経路を追加し、同期経路の成功でも貸出数と取得時間の合計を記録するようにした
+- `postgres/tests/test_pool.rs` に、寿命切れの読み飛ばし、ループの失敗分岐、timeout 0、統計のテストを追加した
