@@ -181,7 +181,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | メソッド | 説明 |
 | --- | --- |
 | `acquire()` / `acquire_with_timeout(d)` | 接続を借りる (`PooledConnection`)。`drop` で返却する |
-| `try_acquire()` | アイドル接続があれば借りる。待たず、新しい接続も作らない |
+| `try_acquire()` | アイドル接続があれば借りる。待たず、新しい接続も作らない。アイドルが長い接続でも ping しない |
 | `stat()` | `PoolStat` (接続数の内訳、取得の待ち時間、破棄の理由の内訳など) |
 | `reset()` | すべての接続を破棄して作り直す。貸出中の接続は返却時に破棄する |
 | `close()` / `close_with_timeout(d)` | プールを止める。後者は貸出中の接続の返却まで待つ |

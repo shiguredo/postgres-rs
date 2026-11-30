@@ -20,7 +20,7 @@
 use crate::connection::{ConnectOptions, Connection};
 use crate::constants::transaction_status;
 use crate::error::{Error, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
 /// 接続を使用する前に生存確認を行うアイドル時間。
@@ -105,6 +105,11 @@ impl fmt::Debug for RecyclingMethod {
 }
 
 /// プール設定。
+///
+/// `before_connect`、`after_connect`、`after_release`、`on_acquire`、
+/// `on_release`、`before_close` はパニックさせないこと。フックのパニックは
+/// タスクの終了やプールの会計を壊しうるため、呼び出し側で捕捉する契約には
+/// していない。
 #[derive(Clone)]
 pub struct PoolConfig {
     /// 最大接続数。
@@ -129,6 +134,8 @@ pub struct PoolConfig {
     ///
     /// 接続ごとに 0 からこの値までの範囲で寿命をばらつかせ、
     /// 同時に作られた接続が一斉に失効するのを防ぐ。
+    /// 寿命とジッターの加算が [`Duration::MAX`] を超える場合は、
+    /// パニックせず上限に張り付く。
     pub max_lifetime_jitter: Duration,
     /// 接続取得のタイムアウト。
     pub acquire_timeout: Duration,
@@ -499,11 +506,30 @@ struct PoolShared {
     idle: Mutex<IdleState>,
     /// 貸出中の接続数。
     active: AtomicUsize,
+    /// 貸出中の接続数が 0 になったことを待機者へ知らせる。
+    active_zero: Notify,
 }
 
 impl PoolShared {
     fn lock_idle(&self) -> MutexGuard<'_, IdleState> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 貸出中の接続数を 1 減らし、0 になったら待機者へ知らせる。
+    ///
+    /// `close_with_timeout` は貸出数だけでなく、高速経路がアイドル接続を
+    /// 取り出した後まだ貸出を確定していない接続も待つ必要がある。
+    /// `active` はその両方を含むため、0 への遷移を通知する。
+    fn release_active(&self) {
+        let previous = self.active.fetch_sub(1, Ordering::AcqRel);
+        let mut became_zero = previous == 1;
+        if previous == 0 {
+            debug_assert!(previous > 0, "connection pool counter underflowed");
+            became_zero = recover_counter_underflow(&self.active, "active");
+        }
+        if became_zero {
+            self.active_zero.notify_waiters();
+        }
     }
 }
 
@@ -553,6 +579,10 @@ struct PoolInner {
     started_at: Instant,
     /// プールが閉じられたかどうか。
     closed: AtomicBool,
+    /// 停止処理が完了したかどうか。
+    shutdown_complete: AtomicBool,
+    /// 停止処理の完了を待つタスクへ知らせる。
+    shutdown_complete_notify: Notify,
     /// マネージャの外で生存確認した接続もリセット前の世代なら貸し出さない。
     generation: AtomicU64,
     /// 貸し出しに成功した延べ数。
@@ -580,8 +610,18 @@ impl PoolInner {
         elapsed_nanos_since(self.started_at, at)
     }
 
-    fn lease_acquired(&self) {
+    /// 貸出数を 1 増やし、貸出を確定できたかを返す。
+    ///
+    /// `close` は `IdleState` のロックを取ってから `closed` を立てる。
+    /// 貸出の確定も同じロックの下で `closed` を確認してから数えることで、
+    /// 停止完了後に新しい貸出が増える競合を防ぐ。
+    fn lease_acquired(&self) -> bool {
+        let _idle = self.shared.lock_idle();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         self.lease_count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn lease_released(&self) {
@@ -757,6 +797,21 @@ struct ManagedConnection {
     idle_since: Option<Instant>,
 }
 
+/// 貸し出す接続がどこから来たかを表す。
+///
+/// アイドルキューから取り出した接続だけが `max_idle_time` の対象になる。
+/// 返却直後の接続は、貸出中に古くなった `idle_since` を持っていても
+/// 直ちに貸し出せる。新規確立の接続も同じくアイドル期限の対象外である。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseOrigin {
+    /// アイドルキューから取り出した接続。
+    Idle,
+    /// 利用者から返却された直後の接続。
+    Returned,
+    /// 確立が完了した直後の接続。
+    New,
+}
+
 impl ManagedConnection {
     /// 接続の返却・点検・引き渡しで共通の安全条件を確認する。
     ///
@@ -800,6 +855,91 @@ impl ManagedConnection {
             return Err(DiscardReason::IdleExpired);
         }
         Ok(())
+    }
+}
+
+/// 接続確立中にタスクが中断された接続を、フック付きで閉じるガード。
+///
+/// `JoinSet::shutdown` は接続確立タスクを中断する。接続を確立した後、
+/// `after_connect` の実行中やマネージャへの返却前に中断された場合でも、
+/// 接続を開いたまま drop しないよう、ガードの Drop で `before_close` を
+/// 呼んでから強制クローズする。正常にマネージャへ返すときは `take` で
+/// ガードを解除する。
+struct PendingConnectionGuard {
+    conn: Option<Connection>,
+    before_close: Option<BeforeCloseHook>,
+}
+
+impl PendingConnectionGuard {
+    fn new(conn: Connection, before_close: Option<BeforeCloseHook>) -> Self {
+        Self {
+            conn: Some(conn),
+            before_close,
+        }
+    }
+
+    fn connection_mut(&mut self) -> &mut Connection {
+        self.conn
+            .as_mut()
+            .expect("Pending connection is already taken")
+    }
+
+    fn take(mut self) -> Connection {
+        self.conn
+            .take()
+            .expect("Pending connection is already taken")
+    }
+}
+
+impl Drop for PendingConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if let Some(hook) = &self.before_close {
+                hook(&mut conn);
+            }
+            conn.force_close();
+        }
+    }
+}
+
+/// 後始末中にタスクが中断された接続を、フック付きで閉じるガード。
+///
+/// ロールバック、セッション初期化、`after_release` の途中で停止処理が
+/// タスクを中断しても、接続を `before_close` なしで drop しない。
+struct CleanupConnectionGuard {
+    conn: Option<ManagedConnection>,
+    before_close: Option<BeforeCloseHook>,
+}
+
+impl CleanupConnectionGuard {
+    fn new(conn: ManagedConnection, before_close: Option<BeforeCloseHook>) -> Self {
+        Self {
+            conn: Some(conn),
+            before_close,
+        }
+    }
+
+    fn connection_mut(&mut self) -> &mut ManagedConnection {
+        self.conn
+            .as_mut()
+            .expect("Cleanup connection is already taken")
+    }
+
+    fn take(mut self) -> ManagedConnection {
+        self.conn
+            .take()
+            .expect("Cleanup connection is already taken")
+    }
+}
+
+impl Drop for CleanupConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if let Some(hook) = &self.before_close {
+                hook(&mut conn.conn);
+            }
+            conn.conn.force_close();
+        }
     }
 }
 
@@ -852,12 +992,6 @@ impl Drop for AcquireCancellation {
     }
 }
 
-/// 接続確立タスクの結果と、その接続を使う取得要求。
-struct ConnectorOutcome {
-    result: Result<ManagedConnection>,
-    waiter: Option<Waiter>,
-}
-
 /// コネクションプール。
 ///
 /// 内部的にマネージャタスクを起動し、接続のライフサイクルを管理する。
@@ -908,11 +1042,13 @@ impl Pool {
                 let before_connect = config.before_connect.clone();
                 let connector = config.connector.clone();
                 let after_connect = config.after_connect.clone();
+                let before_close = config.before_close.clone();
                 connectors.spawn(establish_connection(
                     options,
                     connector,
                     before_connect,
                     after_connect,
+                    before_close,
                     lifetime,
                     0,
                 ));
@@ -970,6 +1106,7 @@ impl Pool {
         let shared = Arc::new(PoolShared {
             idle: Mutex::new(IdleState::new(idle)),
             active: AtomicUsize::new(0),
+            active_zero: Notify::new(),
         });
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(PoolInner {
@@ -978,6 +1115,8 @@ impl Pool {
             config: config.clone(),
             started_at: Instant::now(),
             closed: AtomicBool::new(false),
+            shutdown_complete: AtomicBool::new(false),
+            shutdown_complete_notify: Notify::new(),
             generation: AtomicU64::new(0),
             acquired_total: AtomicU64::new(0),
             acquire_timeout_total: AtomicU64::new(0),
@@ -1004,6 +1143,7 @@ impl Pool {
             generation: 0,
             request_rx,
             connectors: JoinSet::new(),
+            connector_waiters: HashMap::new(),
             replenishers: JoinSet::new(),
             cleanups: JoinSet::new(),
             closers: JoinSet::new(),
@@ -1066,6 +1206,9 @@ impl Pool {
     ///
     /// アイドル接続がない場合は待機せずに `None` を返す。
     /// 新規接続の確立も行わない。
+    /// アイドル状態が長い接続でも、このメソッドは生存確認 (`ping`) を行わない。
+    /// 生存確認を含めて取得したい場合は [`Pool::acquire`] か、
+    /// [`PoolConfig::on_acquire`] を使うこと。
     pub async fn try_acquire(&self) -> Result<Option<PooledConnection>> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Error::interface("Connection pool is closed"));
@@ -1109,17 +1252,25 @@ impl Pool {
         }
         // 貸出フックは取得側タスクで実行する。
         if let Some(hook) = &self.inner.config.on_acquire {
+            // フックの途中で取得 Future が破棄・panic した場合、接続が
+            // プロトコル的に中途半端な状態のまま再利用される可能性がある。
+            // フックを呼ぶ前に破棄予定を立て、完了時だけ解除する。
+            lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
             if let Err(error) = hook(lease.connection_mut()).await {
                 tracing::debug!(error = %error, "on_acquire hook rejected a pooled connection");
-                lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
                 return Ok(None);
             }
             // フックの実行中に寿命が尽きたり、接続が使えなくなったりする。
             let now = Instant::now();
             if let Err(reason) = self.check_lease(&lease, now) {
                 lease.discard_on_drop = Some(reason);
+                if matches!(reason, DiscardReason::Shutdown) {
+                    return Err(Error::interface("Connection pool is closed"));
+                }
                 return Ok(None);
             }
+            // フックと再検査を最後まで完了した接続だけを再利用する。
+            lease.discard_on_drop = None;
         }
         self.inner.acquired_total.fetch_add(1, Ordering::Relaxed);
         Ok(Some(lease))
@@ -1184,9 +1335,11 @@ impl Pool {
             // 貸出フックは取得側タスクで実行する。マネージャで実行すると、
             // フックの待ち時間が他の取得・返却を塞ぐ。
             if let Some(hook) = &self.inner.config.on_acquire {
+                // フックの途中で取得 Future が破棄・panic しても、その接続を
+                // プールへ戻さない。完了時だけ破棄予定を解除する。
+                lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
                 if let Err(error) = hook(lease.connection_mut()).await {
                     tracing::debug!(error = %error, "on_acquire hook rejected a pooled connection");
-                    lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
                     rejected = Some(error);
                     continue;
                 }
@@ -1199,6 +1352,8 @@ impl Pool {
                     }
                     continue;
                 }
+                // フックと再検査を最後まで完了した接続だけを再利用する。
+                lease.discard_on_drop = None;
             }
 
             self.record_acquired(started);
@@ -1305,13 +1460,11 @@ impl Pool {
     fn discard_idle_for_fast_path(&self, conn: ManagedConnection, reason: DiscardReason) {
         let request = PoolRequest::DiscardIdle { conn, reason };
         if let Err(error) = self.inner.request_tx.send(request) {
-            let active = &self.inner.shared.active;
-            let previous = active.fetch_sub(1, Ordering::AcqRel);
-            if previous == 0 {
-                debug_assert!(previous > 0, "connection pool counter underflowed");
-                let _ = recover_counter_underflow(active, "active");
-            }
+            // 会計を 0 にして close_with_timeout を起こす前に、接続を実際に
+            // drop してソケットを閉じる。通知が先行すると、停止成功の時点で
+            // 物理クローズが終わっていない競合が生じる。
             drop(error.0);
+            self.inner.shared.release_active();
         }
     }
 
@@ -1341,7 +1494,9 @@ impl Pool {
         }
         // 貸出フックは接続を渡した後の取得側タスクで実行する。
         // ここで実行すると、フックの待ち時間がマネージャや高速経路を塞ぐ。
-        self.inner.lease_acquired();
+        if !self.inner.lease_acquired() {
+            return Err((conn, DiscardReason::Shutdown));
+        }
         Ok(PooledConnection {
             conn: Some(conn),
             inner: Arc::clone(&self.inner),
@@ -1455,25 +1610,65 @@ impl Pool {
     ///
     /// マネージャタスクに停止を通知し、アイドル接続を閉じる。
     /// 貸出中の接続は、返却時に破棄される。
-    /// 2 回目以降の呼び出しは何もせず `Ok(())` を返す。
+    /// 別のタスクが停止処理中の場合、その完了を待って `Ok(())` を返す。
     pub async fn close(&self) -> Result<()> {
-        if self.inner.closed.swap(true, Ordering::AcqRel) {
+        if self.inner.shutdown_complete.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.inner
-            .request_tx
-            .send(PoolRequest::Close { ack: ack_tx })
-            .map_err(|_| Error::interface("Connection pool manager is already gone"))?;
-        ack_rx
-            .await
-            .map_err(|_| Error::interface("Connection pool manager is already gone"))
+        // 貸出の確定は `IdleState` のロック下で `closed` を確認する。
+        // 停止側も同じロックの下で `closed` を立て、貸出数と停止完了の
+        // 線形化点をそろえる。
+        let already_closed = {
+            let _idle = self.inner.shared.lock_idle();
+            self.inner.closed.swap(true, Ordering::AcqRel)
+        };
+        if !already_closed {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if self
+                .inner
+                .request_tx
+                .send(PoolRequest::Close { ack: ack_tx })
+                .is_err()
+            {
+                self.inner.shutdown_complete.store(true, Ordering::Release);
+                self.inner.shutdown_complete_notify.notify_waiters();
+                return Err(Error::interface("Connection pool manager is already gone"));
+            }
+            let result = ack_rx
+                .await
+                .map_err(|_| Error::interface("Connection pool manager is already gone"));
+            // マネージャは停止処理の最後に完了を記録する。ack の受信が
+            // 先に失敗した場合も、同時に close を呼んだタスクを永久に
+            // 待たせないよう、ここでも完了を確定する。
+            self.inner.shutdown_complete.store(true, Ordering::Release);
+            self.inner.shutdown_complete_notify.notify_waiters();
+            result
+        } else {
+            self.wait_for_shutdown().await;
+            Ok(())
+        }
+    }
+
+    /// 別のタスクが開始した停止処理の完了を待つ。
+    async fn wait_for_shutdown(&self) {
+        loop {
+            // カウント確認より前に待機登録し、完了通知を取りこぼさない。
+            let notified = self.inner.shutdown_complete_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.inner.shutdown_complete.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// プールを閉じ、貸出中の接続がすべて返却されるまで待つ。
     ///
     /// 返却された接続は、貸出数の解放前にソケットを閉じる。
+    /// 高速経路がアイドル接続を取り出した後、まだ貸出を確定していない接続も
+    /// 待つ。停止と貸出の確定は同じ `IdleState` のロックで直列化する。
     /// そのため、この関数が成功した時点でプールが管理していた接続の
     /// 物理クローズも完了している。
     /// 指定したタイムアウトを超えても返却されない場合はエラーを返す。
@@ -1481,23 +1676,33 @@ impl Pool {
     pub async fn close_with_timeout(&self, timeout: Duration) -> Result<()> {
         self.close().await?;
 
-        let wait_for_leases = async {
+        let wait_for_zero = async {
             loop {
                 // カウント確認前に待機登録し、0 への遷移を取りこぼさない。
-                let notified = self.inner.lease_zero.notified();
-                tokio::pin!(notified);
-                let _ = notified.as_mut().enable();
-                if self.inner.lease_count.load(Ordering::Acquire) == 0 {
+                // 貸出数と active の両方を待ち、高速経路がアイドル接続を
+                // 取り出した後まだ貸出を確定していない状態も含める。
+                let lease_notified = self.inner.lease_zero.notified();
+                let active_notified = self.inner.shared.active_zero.notified();
+                tokio::pin!(lease_notified);
+                tokio::pin!(active_notified);
+                let _ = lease_notified.as_mut().enable();
+                let _ = active_notified.as_mut().enable();
+                if self.inner.lease_count.load(Ordering::Acquire) == 0
+                    && self.inner.shared.active.load(Ordering::Acquire) == 0
+                {
                     break;
                 }
-                notified.await;
+                tokio::select! {
+                    _ = lease_notified => {}
+                    _ = active_notified => {}
+                }
             }
             Ok::<(), Error>(())
         };
-        tokio::time::timeout(timeout, wait_for_leases)
+        tokio::time::timeout(timeout, wait_for_zero)
             .await
             .map_err(|_| {
-                Error::interface("Timed out waiting for leased connections to be released")
+                Error::interface("Timed out waiting for pooled connections to be released")
             })??;
         Ok(())
     }
@@ -1616,12 +1821,7 @@ impl PooledConnection {
                     // 待機者がいない場合は従来どおりアイドルキューへ戻す。
                     conn.idle_since = Some(now);
                     idle.push_idle(conn);
-                    let active = &self.inner.shared.active;
-                    let previous = active.fetch_sub(1, Ordering::AcqRel);
-                    if previous == 0 {
-                        debug_assert!(previous > 0, "connection pool counter underflowed");
-                        let _ = recover_counter_underflow(active, "active");
-                    }
+                    self.inner.shared.release_active();
                     self.inner.lease_released();
                     None
                 }
@@ -1649,6 +1849,14 @@ impl PooledConnection {
             PoolRequest::Release { mut conn, discard }
                 if self.inner.closed.load(Ordering::Acquire) =>
             {
+                // Drop が closed を読んだ後に停止が始まる競合経路でも、
+                // 通常の返却と同じフック契約を守る。
+                if let Some(hook) = &self.inner.config.on_release {
+                    hook(&conn.conn);
+                }
+                if let Some(hook) = &self.inner.config.before_close {
+                    hook(&mut conn.conn);
+                }
                 conn.conn.force_close();
                 PoolRequest::Discard {
                     reason: discard.unwrap_or(DiscardReason::Shutdown),
@@ -1660,10 +1868,13 @@ impl PooledConnection {
         self.inner.lease_released();
         // 非同期コンテキスト外から返却するため、送信は同期で行う。
         // チャネルは無制限なので、ここで失敗するのはプールが閉じた場合だけ。
-        if self.inner.request_tx.send(request).is_err() {
+        if let Err(error) = self.inner.request_tx.send(request) {
             // マネージャがいないため、この要求は処理されない。
             // 貸出数は既に戻してあるので、貸出中の数もここで戻す。
-            self.inner.shared.active.fetch_sub(1, Ordering::AcqRel);
+            // active を 0 にして待機者を起こす前に、要求が保持する接続を
+            // drop して物理クローズを先に終える。
+            drop(error.0);
+            self.inner.shared.release_active();
             tracing::debug!("Failed to return a connection to the pool");
         }
     }
@@ -1693,6 +1904,15 @@ impl Drop for PooledConnection {
         // 物理クローズも完了していることを保証するため。
         if self.inner.closed.load(Ordering::Acquire) {
             if let Some(mut conn) = self.conn.take() {
+                // 停止処理中でも、利用者から返却された接続は通常の返却と同じ
+                // フック契約を守る。フックを飛ばすと、接続の後始末や監査を
+                // 前提にした利用者が停止時だけ通知を受け取れなくなる。
+                if let Some(hook) = &self.inner.config.on_release {
+                    hook(&conn.conn);
+                }
+                if let Some(hook) = &self.inner.config.before_close {
+                    hook(&mut conn.conn);
+                }
                 conn.conn.force_close();
             }
             self.release(PoolRequest::Discard {
@@ -1754,7 +1974,13 @@ fn connection_lifetime(config: &PoolConfig, index: u64) -> Duration {
         .saturating_add(1)
         .min(u128::from(u64::MAX)) as u64;
     let jitter = hasher.finish() % span;
-    config.max_lifetime + Duration::from_nanos(jitter)
+    // 利用者が極端に大きい `max_lifetime` とジッターを指定しても、
+    // `Duration` の加算で panic しない。上限に張り付いた接続は
+    // 実質的に寿命切れにならず、通常の停止・リセット経路で破棄される。
+    config
+        .max_lifetime
+        .checked_add(Duration::from_nanos(jitter))
+        .unwrap_or(Duration::MAX)
 }
 
 /// マネージャタスクの本体。
@@ -1789,9 +2015,16 @@ struct PoolManager {
     generation: u64,
     request_rx: mpsc::UnboundedReceiver<PoolRequest>,
     /// 接続確立タスク (取得要求付き)。
-    connectors: JoinSet<ConnectorOutcome>,
+    connectors: JoinSet<Result<ManagedConnection>>,
+    /// 取得要求と接続確立タスクの対応。
+    ///
+    /// 待機者をタスクの外に置くことで、接続確立タスクが panic して
+    /// `JoinError` になった場合も、待機者へエラーを返せる。タスク内だけに
+    /// 待機者を持つと、タスクの panic とともに待機者が失われ、取得側は
+    /// マネージャが消えたと誤認する。
+    connector_waiters: HashMap<Id, Waiter>,
     /// 接続確立タスク (アイドル補充用)。
-    replenishers: JoinSet<ConnectorOutcome>,
+    replenishers: JoinSet<Result<ManagedConnection>>,
     /// トランザクション後始末タスク。
     cleanups: JoinSet<std::result::Result<ManagedConnection, DiscardReason>>,
     /// 接続破棄タスク。
@@ -1851,7 +2084,7 @@ impl PoolManager {
                         }
                     }
                 }
-                Some(result) = self.connectors.join_next() => {
+                Some(result) = self.connectors.join_next_with_id() => {
                     self.handle_connector_result(result);
                 }
                 Some(result) = self.replenishers.join_next() => {
@@ -1891,11 +2124,7 @@ impl PoolManager {
     }
 
     fn release_active(&self) {
-        let previous = self.shared.active.fetch_sub(1, Ordering::AcqRel);
-        if previous == 0 {
-            debug_assert!(previous > 0, "connection pool counter underflowed");
-            let _ = recover_counter_underflow(&self.shared.active, "active");
-        }
+        self.shared.release_active();
     }
 
     /// 現在の状態を取得する。
@@ -2003,7 +2232,7 @@ impl PoolManager {
         }
 
         if let Some(waiter) = self.pop_waiter() {
-            if let Some((lease, available_at)) = self.make_lease(conn, now) {
+            if let Some((lease, available_at)) = self.make_lease(conn, now, LeaseOrigin::Returned) {
                 self.finish_wait(&waiter, available_at);
                 // 受信側が既に破棄されている場合、接続は Drop 経由で返却される。
                 let _ = waiter.reply.send(Ok(lease));
@@ -2023,23 +2252,44 @@ impl PoolManager {
     ///
     /// `now` は呼び出し元が同じ同期区間で取得した時刻を使う。貸出の検査と
     /// 枠待ちの終了時刻を同じ時刻で記録するためである。
+    ///
+    /// `max_idle_time` はアイドルキューにいた時間だけを対象にする。返却直後の
+    /// 接続は、以前にアイドルへ入った時刻が `idle_since` に残っていても、
+    /// 貸出中に経過した時間をアイドル時間として扱わない。返却直後の接続は
+    /// ここで `idle_since` を消し、次に実際にアイドルへ入るまで期限判定に
+    /// 使わない。
     fn make_lease(
         &mut self,
-        conn: ManagedConnection,
+        mut conn: ManagedConnection,
         now: Instant,
+        origin: LeaseOrigin,
     ) -> Option<(PooledConnection, Instant)> {
         let inner = self.inner.upgrade()?;
         if inner.closed.load(Ordering::Acquire) {
             self.discard_connection(conn, DiscardReason::Shutdown);
             return None;
         }
-        if let Err(reason) = conn.check_idle(self.generation, self.config.max_idle_time, now) {
+        let checked = match origin {
+            // アイドルキューから取り出した接続だけ、アイドル期限を検査する。
+            LeaseOrigin::Idle => conn.check_idle(self.generation, self.config.max_idle_time, now),
+            // 返却直後と新規確立の接続は、共通の生存条件だけを検査する。
+            // 返却直後の接続に古い `idle_since` が残っていても破棄しない。
+            LeaseOrigin::Returned | LeaseOrigin::New => conn.check(self.generation, now),
+        };
+        if let Err(reason) = checked {
             self.discard_connection(conn, reason);
             return None;
         }
 
+        if matches!(origin, LeaseOrigin::Returned | LeaseOrigin::New) {
+            // 貸出中の接続を、次の返却までアイドル期限の判定対象にしない。
+            conn.idle_since = None;
+        }
+        if !inner.lease_acquired() {
+            self.discard_connection(conn, DiscardReason::Shutdown);
+            return None;
+        }
         self.shared.active.fetch_add(1, Ordering::AcqRel);
-        inner.lease_acquired();
         Some((
             PooledConnection {
                 conn: Some(conn),
@@ -2157,7 +2407,7 @@ impl PoolManager {
             let conn = conn?;
             // 検査に使う時刻は、取り出した接続ごとに 1 回だけ取る。
             let now = Instant::now();
-            if let Some(lease) = self.make_lease(conn, now) {
+            if let Some(lease) = self.make_lease(conn, now, LeaseOrigin::Idle) {
                 return Some(lease);
             }
         }
@@ -2233,21 +2483,23 @@ impl PoolManager {
             self.config.connector.clone(),
             self.config.before_connect.clone(),
             self.config.after_connect.clone(),
+            self.config.before_close.clone(),
             self.next_lifetime(),
             self.generation,
         );
-        let tasks = if waiter.is_none() {
-            self.replenishing += 1;
-            &mut self.replenishers
-        } else {
-            &mut self.connectors
-        };
-        tasks.spawn(async move {
-            ConnectorOutcome {
-                result: connection.await,
-                waiter,
+        match waiter {
+            Some(waiter) => {
+                // タスク ID と待機者を対応付けてからイベントループへ戻る。
+                // 接続確立タスクが直ちに panic しても、対応表から待機者を
+                // 取り出してエラーを返せるようにするためである。
+                let task = self.connectors.spawn(connection);
+                self.connector_waiters.insert(task.id(), waiter);
             }
-        });
+            None => {
+                self.replenishing += 1;
+                self.replenishers.spawn(connection);
+            }
+        }
     }
 
     /// 返却された接続の後始末を行うタスクを起動する。
@@ -2255,11 +2507,15 @@ impl PoolManager {
     /// `rollback` が `true` の場合はトランザクションをロールバックしてから、
     /// セッションの初期化と返却フックを実行する。
     /// マネージャを塞がないよう、すべての待ち合わせをこのタスクで行う。
-    fn spawn_cleanup(&mut self, mut conn: ManagedConnection, rollback: bool) {
+    fn spawn_cleanup(&mut self, conn: ManagedConnection, rollback: bool) {
         self.cleaning += 1;
         let recycling = self.config.recycling.clone();
         let after_release = self.config.after_release.clone();
+        let before_close = self.config.before_close.clone();
         self.cleanups.spawn(async move {
+            // 停止処理でタスクが中断されても、接続をフックなしで drop しない。
+            let mut guard = CleanupConnectionGuard::new(conn, before_close);
+            let conn = guard.connection_mut();
             if rollback {
                 match tokio::time::timeout(CLEANUP_TIMEOUT, conn.conn.query("ROLLBACK", false))
                     .await
@@ -2267,24 +2523,20 @@ impl PoolManager {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
                         tracing::debug!(error = %error, "Failed to roll back a pooled connection");
-                        conn.conn.force_close();
                         return Err(DiscardReason::RollbackFailed);
                     }
                     Err(_) => {
                         tracing::debug!("Timed out rolling back a pooled connection");
-                        conn.conn.force_close();
                         return Err(DiscardReason::RollbackFailed);
                     }
                 }
             }
             // ロールバック後もトランザクションが残っていれば再利用しない。
             if conn.conn.transaction_status() != transaction_status::IDLE {
-                conn.conn.force_close();
                 return Err(DiscardReason::RollbackFailed);
             }
             if let Err(error) = reset_connection_session(&mut conn.conn, &recycling).await {
                 tracing::debug!(error = %error, "Failed to reset a pooled connection");
-                conn.conn.force_close();
                 return Err(DiscardReason::RecycleFailed);
             }
             if let Some(hook) = after_release {
@@ -2295,18 +2547,115 @@ impl PoolManager {
                             error = %error,
                             "after_release hook rejected a pooled connection"
                         );
-                        conn.conn.force_close();
                         return Err(DiscardReason::RejectedByHook);
                     }
                     Err(_) => {
                         tracing::debug!("Timed out running the after_release hook");
-                        conn.conn.force_close();
                         return Err(DiscardReason::RejectedByHook);
                     }
                 }
             }
-            Ok(conn)
+            Ok(guard.take())
         });
+    }
+
+    /// 停止時に接続確立タスクを中断し、完了済みの結果も取りこぼさず破棄する。
+    ///
+    /// `JoinSet::shutdown` は `join_next` の結果を捨てるため、完了済みの
+    /// 接続が `before_close` なしで drop される。ここでは `abort_all` の後に
+    /// すべての結果を取り出し、接続は通常の破棄経路へ流す。
+    async fn drain_connectors_for_shutdown(&mut self) {
+        self.connectors.abort_all();
+        while let Some(result) = self.connectors.join_next_with_id().await {
+            self.creating = self.creating.saturating_sub(1);
+            match result {
+                Ok((task_id, outcome)) => {
+                    let waiter = self.connector_waiters.remove(&task_id);
+                    if let Some(waiter) = waiter {
+                        self.finish_wait(&waiter, Instant::now());
+                        let _ = waiter
+                            .reply
+                            .send(Err(Error::interface("Connection pool is closed")));
+                    }
+                    match outcome {
+                        Ok(conn) => {
+                            self.created_total += 1;
+                            self.discard_connection(conn, DiscardReason::Shutdown);
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error,
+                                "Connection establishment was aborted during shutdown"
+                            );
+                        }
+                    }
+                }
+                Err(join_error) => {
+                    if let Some(waiter) = self.connector_waiters.remove(&join_error.id()) {
+                        self.finish_wait(&waiter, Instant::now());
+                        let _ = waiter.reply.send(Err(Error::interface(
+                            "Connection establishment task failed",
+                        )));
+                    }
+                    tracing::error!(error = %join_error, "Connection establishment task failed");
+                }
+            }
+        }
+        // 対応表に残った待機者があれば、停止エラーを返して取りこぼさない。
+        let remaining: Vec<Waiter> = self
+            .connector_waiters
+            .drain()
+            .map(|(_, waiter)| waiter)
+            .collect();
+        for waiter in remaining {
+            self.finish_wait(&waiter, Instant::now());
+            let _ = waiter
+                .reply
+                .send(Err(Error::interface("Connection pool is closed")));
+        }
+    }
+
+    /// 停止時にアイドル補充タスクを中断し、完了済みの結果も破棄する。
+    async fn drain_replenishers_for_shutdown(&mut self) {
+        self.replenishers.abort_all();
+        while let Some(result) = self.replenishers.join_next().await {
+            self.creating = self.creating.saturating_sub(1);
+            self.replenishing = self.replenishing.saturating_sub(1);
+            match result {
+                Ok(Ok(conn)) => {
+                    self.created_total += 1;
+                    self.discard_connection(conn, DiscardReason::Shutdown);
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        error = %error,
+                        "Idle connection replenishment was aborted during shutdown"
+                    );
+                }
+                Err(join_error) => {
+                    tracing::error!(
+                        error = %join_error,
+                        "Connection replenishment task failed during shutdown"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 停止時に後始末タスクを中断し、完了済みの結果も破棄する。
+    async fn drain_cleanups_for_shutdown(&mut self) {
+        self.cleanups.abort_all();
+        while let Some(result) = self.cleanups.join_next().await {
+            self.cleaning = self.cleaning.saturating_sub(1);
+            match result {
+                Ok(Ok(conn)) => self.discard_connection(conn, DiscardReason::Shutdown),
+                Ok(Err(reason)) => self.record_closed(reason),
+                Err(join_error) => {
+                    tracing::error!(error = %join_error, "Connection cleanup task failed");
+                    self.record_closed(DiscardReason::RollbackFailed);
+                }
+            }
+        }
     }
 
     /// 理由を一度だけ計上し、別タスクで接続を閉じる。
@@ -2331,15 +2680,13 @@ impl PoolManager {
     /// 接続確立タスクの完了を処理する。
     fn handle_connector_result(
         &mut self,
-        result: std::result::Result<ConnectorOutcome, JoinError>,
+        result: std::result::Result<(Id, Result<ManagedConnection>), JoinError>,
     ) {
         self.creating = self.creating.saturating_sub(1);
 
         match result {
-            Ok(ConnectorOutcome {
-                result: Ok(conn),
-                waiter,
-            }) => {
+            Ok((task_id, Ok(conn))) => {
+                let waiter = self.connector_waiters.remove(&task_id);
                 self.created_total += 1;
                 // 確立タスクの完了を待った後なので、時刻を取り直す。
                 let now = Instant::now();
@@ -2347,7 +2694,7 @@ impl PoolManager {
                     Ok(()) => match waiter {
                         Some(waiter) if !waiter.reply.is_closed() => {
                             let response = self
-                                .make_lease(conn, now)
+                                .make_lease(conn, now, LeaseOrigin::New)
                                 .map(|(lease, _)| lease)
                                 .ok_or_else(|| {
                                     Error::interface(
@@ -2372,18 +2719,25 @@ impl PoolManager {
                 self.try_serve_waiters();
                 self.maybe_replenish();
             }
-            Ok(ConnectorOutcome {
-                result: Err(error),
-                waiter,
-            }) => {
+            Ok((task_id, Err(error))) => {
+                let waiter = self.connector_waiters.remove(&task_id);
                 if let Some(waiter) = waiter {
                     let _ = waiter.reply.send(Err(error));
                 }
                 self.try_serve_waiters();
+                self.maybe_replenish();
             }
             Err(join_error) => {
                 tracing::error!(error = %join_error, "Connection establishment task failed");
+                // タスク内に待機者を閉じ込めていないため、panic した場合も
+                // 対応表から取り出して明示的なエラーを返せる。
+                if let Some(waiter) = self.connector_waiters.remove(&join_error.id()) {
+                    let _ = waiter.reply.send(Err(Error::interface(
+                        "Connection establishment task failed",
+                    )));
+                }
                 self.try_serve_waiters();
+                self.maybe_replenish();
             }
         }
     }
@@ -2391,15 +2745,13 @@ impl PoolManager {
     /// アイドル補充タスクの完了を処理する。
     fn handle_replenisher_result(
         &mut self,
-        result: std::result::Result<ConnectorOutcome, JoinError>,
+        result: std::result::Result<Result<ManagedConnection>, JoinError>,
     ) {
         self.creating = self.creating.saturating_sub(1);
         self.replenishing = self.replenishing.saturating_sub(1);
 
         match result {
-            Ok(ConnectorOutcome {
-                result: Ok(conn), ..
-            }) => {
+            Ok(Ok(conn)) => {
                 self.created_total += 1;
                 // 補充タスクの完了を待った後なので、時刻を取り直す。
                 let now = Instant::now();
@@ -2415,9 +2767,7 @@ impl PoolManager {
                 self.try_serve_waiters();
                 self.maybe_replenish();
             }
-            Ok(ConnectorOutcome {
-                result: Err(error), ..
-            }) => {
+            Ok(Err(error)) => {
                 self.replenishment_paused = true;
                 tracing::warn!(error = %error, "Failed to replenish an idle connection");
                 self.try_serve_waiters();
@@ -2512,10 +2862,11 @@ impl PoolManager {
             self.closed_total += 1;
         }
 
-        // 進行中の接続確立・後始末を中止して待つ。
-        self.connectors.shutdown().await;
-        self.replenishers.shutdown().await;
-        self.cleanups.shutdown().await;
+        // 進行中の接続確立・後始末を中止する。完了済みの結果も `join_next`
+        // で取り出し、接続をフックなしで捨てない。
+        self.drain_connectors_for_shutdown().await;
+        self.drain_replenishers_for_shutdown().await;
+        self.drain_cleanups_for_shutdown().await;
 
         // 以降の送信を失敗させ、バッファ済みの要求だけを取り出す。
         // 閉じずに drain すると、drain の後に送られた要求がキューに残ったまま
@@ -2530,6 +2881,9 @@ impl PoolManager {
                 // 返却は通常の返却と同じく、貸出数を戻してから接続を閉じる。
                 PoolRequest::Release { conn, discard } => {
                     self.release_active();
+                    if let Some(hook) = &self.config.on_release {
+                        hook(&conn.conn);
+                    }
                     self.discard_connection(conn, discard.unwrap_or(DiscardReason::Shutdown));
                 }
                 // 高速取得の検査に失敗した接続も、貸出数を戻してから閉じる。
@@ -2562,6 +2916,13 @@ impl PoolManager {
             self.closed_total += 1;
         }
 
+        // 同時に close を呼んだタスクを待たせないよう、停止処理の完了を
+        // 記録してからマネージャの応答を返す。マネージャが Weak を
+        // 取得できない場合は、呼び出し側も存在しないため通知は不要である。
+        if let Some(inner) = self.inner.upgrade() {
+            inner.shutdown_complete.store(true, Ordering::Release);
+            inner.shutdown_complete_notify.notify_waiters();
+        }
         tracing::info!("Connection pool shutting down");
     }
 }
@@ -2618,24 +2979,28 @@ async fn establish_connection(
     connector: Option<Connector>,
     before_connect: Option<BeforeConnectHook>,
     after_connect: Option<ConnectionHook>,
+    before_close: Option<BeforeCloseHook>,
     lifetime: Duration,
     generation: u64,
 ) -> Result<ManagedConnection> {
     if let Some(hook) = before_connect {
         hook(&mut options);
     }
-    let mut conn = match connector {
+    let conn = match connector {
         Some(connector) => connector(options).await?,
         None => Connection::connect(options).await?,
     };
+    // 接続確立後にタスクが中断されても、確立済みの接続に before_close を
+    // 通してから閉じる。マネージャへ返すときは take でガードを解除する。
+    let mut conn = PendingConnectionGuard::new(conn, before_close);
     let created_at = Instant::now();
     if let Some(hook) = after_connect
-        && let Err(error) = hook(&mut conn).await
+        && let Err(error) = hook(conn.connection_mut()).await
     {
         tracing::debug!(error = %error, "after_connect hook rejected a new pooled connection");
-        conn.force_close();
         return Err(error);
     }
+    let conn = conn.take();
     Ok(ManagedConnection {
         conn: Box::new(conn),
         created_at,
@@ -2729,6 +3094,7 @@ mod tests {
         let shared = Arc::new(PoolShared {
             idle: Mutex::new(IdleState::new(VecDeque::new())),
             active: AtomicUsize::new(0),
+            active_zero: Notify::new(),
         });
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(PoolInner {
@@ -2737,6 +3103,8 @@ mod tests {
             config: config.clone(),
             started_at: Instant::now(),
             closed: AtomicBool::new(false),
+            shutdown_complete: AtomicBool::new(false),
+            shutdown_complete_notify: Notify::new(),
             generation: AtomicU64::new(0),
             acquired_total: AtomicU64::new(0),
             acquire_timeout_total: AtomicU64::new(0),
@@ -2763,6 +3131,7 @@ mod tests {
             generation: 0,
             request_rx,
             connectors: JoinSet::new(),
+            connector_waiters: HashMap::new(),
             replenishers: JoinSet::new(),
             cleanups: JoinSet::new(),
             closers: JoinSet::new(),
@@ -3291,6 +3660,24 @@ mod tests {
         );
     }
 
+    /// 寿命とジッターの加算が `Duration` の上限を超えても panic しないことを確認する。
+    #[test]
+    fn test_connection_lifetime_saturates_at_duration_max() {
+        let config = PoolConfig {
+            max_lifetime: Duration::MAX - Duration::from_nanos(1),
+            max_lifetime_jitter: Duration::from_secs(1),
+            ..Default::default()
+        };
+
+        for index in 0..64 {
+            let lifetime = connection_lifetime(&config, index);
+            assert!(
+                lifetime >= config.max_lifetime,
+                "飽和した寿命が最大生存時間を下回りました"
+            );
+        }
+    }
+
     /// 接続を作らない設定でも統計の取得と停止ができることを確認する。
     #[tokio::test]
     async fn test_stat_and_close_without_connections() {
@@ -3535,6 +3922,86 @@ mod tests {
         assert_eq!(
             manager.closed_total, 1,
             "停止中に届いた破棄要求が破棄として計上されていません"
+        );
+    }
+
+    /// 接続確立タスクが panic しても、待機者へエラーが返ることを確認する。
+    ///
+    /// 待機者をタスク内だけに持つ実装では、JoinError の時点で待機者が
+    /// 失われ、取得側には「マネージャが消えた」という誤ったエラーが返る。
+    #[tokio::test]
+    async fn test_connector_panic_reports_error_to_waiter() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+        .with_connector(|_options| async {
+            panic!("接続確立タスクの panic を検証します");
+        });
+        let pool = Pool::start_lazy(ConnectOptions::default(), config)
+            .await
+            .expect("プールの起動に失敗しました");
+
+        let error = match pool.acquire().await {
+            Ok(_) => panic!("接続確立タスクの panic 後も取得が成功しました"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.message(),
+            "Connection establishment task failed",
+            "接続確立タスクの panic が待機者へ正しく伝わりませんでした"
+        );
+
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 接続確立処理が返したエラーが、そのまま待機者へ届くことを確認する。
+    #[tokio::test]
+    async fn test_connector_error_reports_to_waiter() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+        .with_connector(|_options| async {
+            Err::<Connection, _>(Error::interface("connector failed in test"))
+        });
+        let pool = Pool::start_lazy(ConnectOptions::default(), config)
+            .await
+            .expect("プールの起動に失敗しました");
+
+        let error = match pool.acquire().await {
+            Ok(_) => panic!("接続確立処理のエラー後も取得が成功しました"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.message(),
+            "connector failed in test",
+            "接続確立処理のエラーが待機者へ伝わりませんでした"
+        );
+
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 停止フラグが立った後は、高速経路でも貸出数を増やさないことを確認する。
+    #[tokio::test]
+    async fn test_lease_acquired_rejects_after_close() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        inner.closed.store(true, Ordering::Release);
+
+        assert!(!inner.lease_acquired(), "停止後の貸出確定が成功しました");
+        assert_eq!(
+            inner.lease_count.load(Ordering::Acquire),
+            0,
+            "停止後の貸出確定で貸出数が増えました"
         );
     }
 }

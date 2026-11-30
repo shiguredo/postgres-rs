@@ -59,6 +59,9 @@ async fn start_pgbouncer(
     ContainerAsync<GenericImage>,
 ) {
     let (postgres_options, postgres) = helpers::build_postgres_options().await;
+    // pgbouncer のテストは PostgreSQL コンテナのブリッジ IP を必要とするため、
+    // 外部 PostgreSQL を使う環境変数では実行できない。
+    let postgres = postgres.expect("pgbouncer テストには PostgreSQL コンテナが必要です");
 
     // pgbouncer はコンテナの IP で PostgreSQL に接続する。
     let postgres_ip = postgres

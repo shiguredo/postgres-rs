@@ -57,8 +57,51 @@ fn postgres_image(version: &str) -> ContainerRequest<GenericImage> {
         )
 }
 
-/// コンテナ起動後の PostgreSQL に接続するための接続オプションを組み立てる。
-pub async fn build_postgres_options() -> (ConnectOptions, ContainerAsync<GenericImage>) {
+/// 環境変数で指定された外部 PostgreSQL の接続オプションを組み立てる。
+///
+/// `POSTGRES_TEST_HOST` が設定されている場合はコンテナを起動せず、
+/// 同じホストの PostgreSQL を使ってテストする。ポートは
+/// `POSTGRES_TEST_PORT`、ユーザーは `POSTGRES_TEST_USER`、パスワードは
+/// `POSTGRES_TEST_PASSWORD`、データベースは `POSTGRES_TEST_DB` で指定する。
+/// 平文接続と平文パスワードの制約に従うため、ローカルの接続先だけを受け付ける。
+/// サーバーバージョンを検証するテストでは `POSTGRES_VERSION` も実際の
+/// メジャーバージョンに合わせる。
+fn external_postgres_options() -> Option<ConnectOptions> {
+    let host = std::env::var("POSTGRES_TEST_HOST").ok()?;
+    assert!(
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") || host.starts_with('/'),
+        "外部 PostgreSQL のテストはローカルの接続先に限ります"
+    );
+    let port = std::env::var("POSTGRES_TEST_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5432);
+    let user = std::env::var("POSTGRES_TEST_USER").unwrap_or_else(|_| "postgres".to_string());
+    let password =
+        std::env::var("POSTGRES_TEST_PASSWORD").unwrap_or_else(|_| "password".to_string());
+    let database = std::env::var("POSTGRES_TEST_DB").unwrap_or_else(|_| "test".to_string());
+    Some(ConnectOptions {
+        host,
+        port,
+        user,
+        password: password.into_bytes(),
+        database: Some(database),
+        // 応答しない接続でテストが長く止まらないよう、認証タイムアウトを短くする。
+        connect_timeout: Duration::from_secs(5),
+        ssl_mode: SslMode::Disabled,
+        ..Default::default()
+    })
+}
+
+/// テスト用 PostgreSQL に接続するための接続オプションを組み立てる。
+///
+/// 環境変数 `POSTGRES_TEST_HOST` があれば外部 PostgreSQL を使い、
+/// なければ PostgreSQL コンテナを起動する。戻り値の 2 番目はコンテナを
+/// テストの間だけ保持するためのもので、外部 PostgreSQL の場合は `None` になる。
+pub async fn build_postgres_options() -> (ConnectOptions, Option<ContainerAsync<GenericImage>>) {
+    if let Some(options) = external_postgres_options() {
+        return (options, None);
+    }
     let version = postgres_version();
     let node = postgres_image(&version)
         .with_env_var("POSTGRES_PASSWORD", "password")
@@ -93,12 +136,12 @@ pub async fn build_postgres_options() -> (ConnectOptions, ContainerAsync<Generic
         ssl_mode: SslMode::Disabled,
         ..Default::default()
     };
-    (options, node)
+    (options, Some(node))
 }
 
 /// PostgreSQL に接続する。
 ///
-/// コンテナは本番サーバーの起動まで待ってから返るため、リトライしない。
+/// テスト用 PostgreSQL は接続可能になってから返るため、リトライしない。
 pub async fn connect(options: &ConnectOptions) -> Connection {
     Connection::connect(options.clone())
         .await

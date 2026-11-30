@@ -1263,6 +1263,85 @@ mod reuse_safety {
         pool.close().await.expect("プールの停止に失敗しました");
     }
 
+    /// 長く貸し出した接続を待機者へ返却しても、idle 期限切れにしない。
+    ///
+    /// 接続はいったんアイドルへ戻してから再度借り、`max_idle_time` より長く
+    /// 貸出中に保持する。返却時に待機者がいても、貸出中の経過時間を
+    /// アイドル時間として扱わず、同じ接続をそのまま渡すことを確認する。
+    /// on_release を設定して Direct Handoff ではなくマネージャ経由の返却にし、
+    /// `PoolManager::offer` の検査経路を通す。
+    #[tokio::test]
+    async fn test_returned_connection_is_not_idle_expired_for_waiter() {
+        use shiguredo_tokio_postgres::connection::Connection;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let max_idle_time = Duration::from_millis(100);
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                max_idle_time,
+                acquire_timeout: Duration::from_secs(10),
+                health_check_interval: Duration::from_secs(60),
+                on_release: Some(Arc::new(|_conn: &Connection| {})),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // いったんアイドルへ戻し、同じ接続を再度借りる。
+        let first = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = first.connection().backend_process_id();
+        drop(first);
+        let held = pool.acquire().await.expect("接続の再取得に失敗しました");
+        assert_eq!(
+            held.connection().backend_process_id(),
+            pid,
+            "同じ接続を再取得できませんでした"
+        );
+
+        // 貸出中に idle 期限を超える時間を経過させる。
+        tokio::time::sleep(max_idle_time + Duration::from_millis(200)).await;
+        let mut waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire().await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = pool.stat().await.expect("統計の取得に失敗しました");
+            if stat.waiting == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "待機者が取得要求をキューへ入れませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 貸出中の接続を返却すると、待機者へそのまま渡る。
+        drop(held);
+        let lease = tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+            .await
+            .expect("待機者が接続を受け取れませんでした")
+            .expect("待機タスクが失敗しました")
+            .expect("待機していた接続の取得に失敗しました");
+        assert_eq!(
+            lease.connection().backend_process_id(),
+            pid,
+            "返却直後の健全な接続が idle 期限切れとして破棄されました"
+        );
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.idle_expired, 0,
+            "返却直後の健全な接続が idle 期限切れに計上されました"
+        );
+
+        drop(lease);
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
     /// 確立後フックが閉じた接続でプールの準備や貸出を成功扱いにしない。
     #[tokio::test]
     async fn test_after_connect_cannot_lend_closed_connection() {
@@ -1476,6 +1555,246 @@ mod async_hooks {
         pool.close().await.expect("プールの停止に失敗しました");
     }
 
+    /// 停止中に貸出中の接続を返却しても、返却・クローズのフックが動く。
+    ///
+    /// close が closed を立てた後に接続を drop する経路でも、通常の返却と
+    /// 同じ on_release と before_close の契約を守る。
+    #[tokio::test]
+    async fn test_close_notifies_hooks_for_lease_dropped_during_shutdown() {
+        use std::future::{Future, poll_fn};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let on_release_count = Arc::new(AtomicUsize::new(0));
+        let before_close_count = Arc::new(AtomicUsize::new(0));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let config = PoolConfig {
+            on_release: Some(Arc::new({
+                let count = Arc::clone(&on_release_count);
+                move |_conn: &Connection| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            before_close: Some(Arc::new({
+                let count = Arc::clone(&before_close_count);
+                move |_conn: &mut Connection| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..config
+        };
+        let pool = helpers::start_pool(&options, config).await;
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+
+        let mut closing = Box::pin(pool.close_with_timeout(Duration::from_secs(5)));
+        // 1 回目の poll で closed を立て、停止要求をマネージャへ送る。
+        poll_fn(|cx| {
+            assert!(
+                closing.as_mut().poll(cx).is_pending(),
+                "貸出中の接続があるのに停止が完了しました"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        // 停止中に返却する。貸出数の解放は close_with_timeout の待ちを
+        // 妨げないが、フックは通常の返却と同じく呼ばれる必要がある。
+        drop(lease);
+        closing
+            .await
+            .expect("停止中の接続返却後の停止に失敗しました");
+
+        assert_eq!(
+            on_release_count.load(Ordering::SeqCst),
+            1,
+            "停止中の返却で on_release が呼ばれませんでした"
+        );
+        assert_eq!(
+            before_close_count.load(Ordering::SeqCst),
+            1,
+            "停止中の返却で before_close が呼ばれませんでした"
+        );
+    }
+
+    /// 同時に呼ばれた close が、進行中の停止処理の完了まで待つことを確認する。
+    ///
+    /// before_close を意図的に遅らせ、その間に 2 回目の close を呼ぶ。
+    /// 既に closed が立っていることだけを理由に 2 回目が成功すると、
+    /// 停止処理が終わる前に呼び出し側がプールを閉じたと誤認する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_close_waits_for_shutdown_completion() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let hook_started = Arc::new(AtomicBool::new(false));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            before_close: Some(Arc::new({
+                let hook_started = Arc::clone(&hook_started);
+                move |_conn: &mut Connection| {
+                    hook_started.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })),
+            ..Default::default()
+        };
+        let pool = helpers::start_pool(&options, config).await;
+
+        // 停止時に before_close を通るよう、アイドル接続を 1 本用意する。
+        drop(pool.acquire().await.expect("接続の取得に失敗しました"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = pool.stat().await.expect("統計の取得に失敗しました");
+            if stat.idle == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "アイドル接続が用意されませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let first = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.close().await }
+        });
+        while !hook_started.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "before_close が開始されませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let second = tokio::time::timeout(Duration::from_millis(100), pool.close()).await;
+        assert!(
+            second.is_err(),
+            "停止処理が完了する前に 2 回目の close が成功しました"
+        );
+
+        first
+            .await
+            .expect("停止タスクが失敗しました")
+            .expect("1 回目の停止に失敗しました");
+        pool.close()
+            .await
+            .expect("停止完了後の close が失敗しました");
+    }
+
+    /// 停止で後始末タスクを中断しても、before_close が呼ばれることを確認する。
+    #[tokio::test]
+    async fn test_close_calls_before_close_for_aborted_cleanup() {
+        use std::future::pending;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let started = Arc::new(Semaphore::new(0));
+        let before_close_count = Arc::new(AtomicUsize::new(0));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            before_close: Some(Arc::new({
+                let count = Arc::clone(&before_close_count);
+                move |_conn: &mut Connection| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        }
+        .with_after_release({
+            let started = Arc::clone(&started);
+            move |_conn| {
+                let started = Arc::clone(&started);
+                Box::pin(async move {
+                    started.add_permits(1);
+                    pending::<()>().await;
+                    Ok(())
+                })
+            }
+        });
+        let pool = helpers::start_pool(&options, config).await;
+
+        drop(pool.acquire().await.expect("接続の取得に失敗しました"));
+        let permit = tokio::time::timeout(Duration::from_secs(5), started.acquire())
+            .await
+            .expect("after_release が実行されませんでした")
+            .expect("after_release の開始通知を受け取れませんでした");
+        drop(permit);
+
+        pool.close().await.expect("プールの停止に失敗しました");
+        assert_eq!(
+            before_close_count.load(Ordering::SeqCst),
+            1,
+            "後始末タスクの中断で before_close が呼ばれませんでした"
+        );
+    }
+
+    /// 停止で接続確立タスクを中断しても、before_close が呼ばれることを確認する。
+    #[tokio::test]
+    async fn test_close_calls_before_close_for_aborted_connector() {
+        use std::future::pending;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let started = Arc::new(Semaphore::new(0));
+        let before_close_count = Arc::new(AtomicUsize::new(0));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            before_close: Some(Arc::new({
+                let count = Arc::clone(&before_close_count);
+                move |_conn: &mut Connection| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        }
+        .with_after_connect({
+            let started = Arc::clone(&started);
+            move |_conn| {
+                let started = Arc::clone(&started);
+                Box::pin(async move {
+                    started.add_permits(1);
+                    pending::<()>().await;
+                    Ok(())
+                })
+            }
+        });
+        let pool = helpers::start_pool(&options, config).await;
+
+        let acquiring = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire().await }
+        });
+        let permit = tokio::time::timeout(Duration::from_secs(5), started.acquire())
+            .await
+            .expect("after_connect が実行されませんでした")
+            .expect("after_connect の開始通知を受け取れませんでした");
+        drop(permit);
+
+        pool.close().await.expect("プールの停止に失敗しました");
+        let result = acquiring.await.expect("取得タスクが失敗しました");
+        assert!(result.is_err(), "停止後も接続の取得が成功しました");
+        assert_eq!(
+            before_close_count.load(Ordering::SeqCst),
+            1,
+            "接続確立タスクの中断で before_close が呼ばれませんでした"
+        );
+    }
+
     /// 確立後フックのエラーで接続の確立が失敗することを確認する。
     #[tokio::test]
     async fn test_after_connect_error_rejects_the_connection() {
@@ -1529,6 +1848,86 @@ mod async_hooks {
         assert!(
             stat.discarded.rejected_by_hook >= 1,
             "貸出フックで破棄した接続の集計が一致しません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// on_acquire の実行中に取得 Future が破棄された接続を再利用しない。
+    ///
+    /// フックが SET を実行した後に停止した状態で取得をキャンセルする。
+    /// フックを呼ぶ前に破棄予定を立てていない実装では、接続が健全なまま
+    /// アイドルへ戻り、次の取得で同じバックエンドが再利用される。
+    #[tokio::test]
+    async fn test_canceled_on_acquire_discards_the_connection() {
+        use std::future::pending;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use tokio::sync::Semaphore;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let started = Arc::new(Semaphore::new(0));
+        let observed_pid = Arc::new(AtomicU32::new(0));
+        let first_invocation = Arc::new(AtomicBool::new(true));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        }
+        .with_on_acquire({
+            let started = Arc::clone(&started);
+            let observed_pid = Arc::clone(&observed_pid);
+            let first_invocation = Arc::clone(&first_invocation);
+            move |conn| {
+                let started = Arc::clone(&started);
+                let observed_pid = Arc::clone(&observed_pid);
+                let first_invocation = Arc::clone(&first_invocation);
+                Box::pin(async move {
+                    conn.execute("SET application_name = 'interrupted-hook'", &[], false)
+                        .await?;
+                    // 最初の取得だけフックを停止させ、キャンセル後の取得は
+                    // 通常どおり完了させる。フック自体が毎回停止すると、
+                    // 再接続の検証ができない。
+                    if first_invocation.swap(false, Ordering::SeqCst) {
+                        observed_pid.store(conn.backend_process_id(), Ordering::SeqCst);
+                        started.add_permits(1);
+                        pending::<()>().await;
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let pool = helpers::start_pool(&options, config).await;
+
+        let acquiring = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire().await }
+        });
+        let permit = tokio::time::timeout(Duration::from_secs(5), started.acquire())
+            .await
+            .expect("on_acquire が実行されませんでした")
+            .expect("on_acquire の開始通知を受け取れませんでした");
+        drop(permit);
+
+        // フックが SET を実行した状態で取得をキャンセルする。
+        acquiring.abort();
+        let _ = acquiring.await;
+
+        let lease = pool
+            .acquire()
+            .await
+            .expect("キャンセル後の接続の取得に失敗しました");
+        assert_ne!(
+            lease.connection().backend_process_id(),
+            observed_pid.load(Ordering::SeqCst),
+            "on_acquire を中断した接続が再利用されました"
+        );
+        drop(lease);
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.rejected_by_hook, 1,
+            "on_acquire を中断した接続の破棄が計上されていません"
         );
         pool.close().await.expect("プールの停止に失敗しました");
     }

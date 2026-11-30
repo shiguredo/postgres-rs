@@ -563,6 +563,10 @@ async fn main() {
 `SET`、一時テーブル、`LISTEN` などのセッション状態は次の利用者に持ち越されます。
 状態を残したくない場合は `RecyclingMethod::Clean` を指定してください。
 `Clean` は `DISCARD ALL` を実行するため、プリペアドステートメントは無効になります。
+`try_acquire` は待機せず、アイドル状態が長い接続でも生存確認 (`ping`) を行いません。
+生存確認を含めて接続を取得する場合は `acquire` を使うか、`on_acquire` を設定してください。
+設計上の保証と pgxpool / tokio-postgres との比較は
+[`docs/pool-design.md`](docs/pool-design.md) を参照してください。
 
 ```rust
 use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection, SslMode};
