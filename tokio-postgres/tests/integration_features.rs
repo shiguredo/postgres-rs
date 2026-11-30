@@ -9,15 +9,15 @@
 #[path = "helpers/helpers.rs"]
 mod helpers;
 
-use shiguredo_postgres::batch::Batch;
-use shiguredo_postgres::connection::Connection;
-use shiguredo_postgres::constants::oid;
-use shiguredo_postgres::converters::Value;
-use shiguredo_postgres::cursor::Cursor;
-use shiguredo_postgres::datetime::Date;
-use shiguredo_postgres::error::Error;
-use shiguredo_postgres::pool::PoolConfig;
-use shiguredo_postgres::transaction::{IsolationLevel, TxOptions};
+use shiguredo_tokio_postgres::batch::Batch;
+use shiguredo_tokio_postgres::connection::Connection;
+use shiguredo_tokio_postgres::constants::oid;
+use shiguredo_tokio_postgres::converters::Value;
+use shiguredo_tokio_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::datetime::Date;
+use shiguredo_tokio_postgres::error::Error;
+use shiguredo_tokio_postgres::pool::PoolConfig;
+use shiguredo_tokio_postgres::transaction::{IsolationLevel, TxOptions};
 use std::time::Duration;
 
 /// サーバー上のプリペアドステートメントの数を確認する。

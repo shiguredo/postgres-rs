@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use shiguredo_postgres_core::connection::packet::PacketStream;
+use shiguredo_postgres::connection::packet::PacketStream;
 
 fuzz_target!(|data: &[u8]| {
     // 一度に全バイトを供給するパス。

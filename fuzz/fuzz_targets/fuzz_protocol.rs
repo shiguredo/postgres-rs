@@ -4,8 +4,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use shiguredo_postgres_core::constants::backend;
-use shiguredo_postgres_core::protocol::{
+use shiguredo_postgres::constants::backend;
+use shiguredo_postgres::protocol::{
     AuthenticationRequest, BackendKeyData, CommandComplete, CopyResponse, DataRow,
     ErrorResponse, NoticeResponse, NotificationResponse, ParameterDescription, ParameterStatus,
     PostgresPacket, ReadyForQuery, RowDescription,

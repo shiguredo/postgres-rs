@@ -10,7 +10,7 @@
 
 use aws_lc_rs::{hmac, pbkdf2};
 use base64ct::{Base64, Encoding};
-use shiguredo_postgres_core::auth::ScramClient;
+use shiguredo_postgres::auth::ScramClient;
 use std::cell::Cell;
 use std::num::NonZeroU32;
 

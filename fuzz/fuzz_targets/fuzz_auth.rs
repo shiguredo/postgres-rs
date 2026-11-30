@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use shiguredo_postgres_core::auth::ScramClient;
+use shiguredo_postgres::auth::ScramClient;
 
 fuzz_target!(|data: &[u8]| {
     // 任意の入力に対して SCRAM のサーバー最初・最終メッセージの処理が

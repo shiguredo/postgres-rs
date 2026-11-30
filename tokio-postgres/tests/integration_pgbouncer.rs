@@ -16,9 +16,9 @@ mod helpers;
 
 use shiguredo_container::core::IntoContainerPort;
 use shiguredo_container::{AsyncRunner, ContainerAsync, GenericImage, ImageExt, WaitFor};
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
-use shiguredo_postgres::error::Error;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
+use shiguredo_tokio_postgres::error::Error;
 
 /// pgbouncer のイメージ。CloudNativePG が PGDG の pgbouncer パッケージから作っている。
 const PGBOUNCER_IMAGE: &str = "ghcr.io/cloudnative-pg/pgbouncer";

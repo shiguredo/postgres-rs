@@ -88,7 +88,7 @@ name = "fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "shiguredo_postgres_core",
+ "shiguredo_postgres",
 ]
 
 [[package]]
@@ -171,7 +171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "shiguredo_postgres_core"
+name = "shiguredo_postgres"
 version = "2026.0.0"
 dependencies = [
  "aws-lc-rs",

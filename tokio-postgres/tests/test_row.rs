@@ -125,7 +125,7 @@ async fn test_query_all_reads_every_row() {
     let rows = conn
         .query_all(
             "SELECT n AS id, 'row ' || n AS label FROM generate_series(1, $1::int4) AS n ORDER BY n",
-            &[shiguredo_postgres::converters::Value::Int4(3)],
+            &[shiguredo_tokio_postgres::converters::Value::Int4(3)],
         )
         .await
         .expect("複数行の取得に失敗しました");

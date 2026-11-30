@@ -43,7 +43,7 @@ test = false
 libfuzzer-sys = "0.4"
 
 # Sans I/O な PostgreSQL プロトコル実装
-[dependencies.shiguredo_postgres_core]
-path = "../postgres-core"
+[dependencies.shiguredo_postgres]
+path = "../postgres"
 
 [workspace]

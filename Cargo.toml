@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pbt", "postgres", "postgres-core"]
+members = ["pbt", "postgres", "tokio-postgres"]
 exclude = ["fuzz"]
 
 [workspace.package]

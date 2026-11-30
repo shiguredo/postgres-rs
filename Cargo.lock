@@ -421,7 +421,7 @@ dependencies = [
  "aws-lc-rs",
  "base64ct",
  "noprop",
- "shiguredo_postgres_core",
+ "shiguredo_postgres",
 ]
 
 [[package]]
@@ -698,25 +698,25 @@ version = "2026.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
- "rcgen",
- "rustls",
- "rustls-native-certs",
- "rustls-platform-verifier",
- "shiguredo_container",
- "shiguredo_postgres_core",
- "socket2",
- "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "shiguredo_postgres_core"
+name = "shiguredo_tokio_postgres"
 version = "2026.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
+ "shiguredo_container",
+ "shiguredo_postgres",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

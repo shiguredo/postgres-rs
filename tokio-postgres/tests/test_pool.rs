@@ -12,11 +12,11 @@
 #[path = "helpers/helpers.rs"]
 mod helpers;
 
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::constants::transaction_status;
-use shiguredo_postgres::converters::Value;
-use shiguredo_postgres::cursor::Cursor;
-use shiguredo_postgres::pool::PoolConfig;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::constants::transaction_status;
+use shiguredo_tokio_postgres::converters::Value;
+use shiguredo_tokio_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::pool::PoolConfig;
 use std::time::Duration;
 
 /// 破棄した接続の枠が解放されることを確認する。
@@ -1162,7 +1162,7 @@ async fn test_canceled_waiter_does_not_lose_released_connection() {
 /// このテストは通常の引き渡し順を確認するものであり、待機者を取り出してから
 /// 再キューイングするまでの競合ウィンドウの回帰試験ではない。そのウィンドウは
 /// `#[tokio::test]` の既定の current_thread では決定的に再現できないため、
-/// `postgres/src/pool.rs` の単体テストで検証する。
+/// `tokio-postgres/src/pool.rs` の単体テストで検証する。
 #[tokio::test]
 async fn test_waiters_acquire_connections_in_fifo_order() {
     use std::future::{Future, poll_fn};
@@ -1227,7 +1227,7 @@ async fn test_waiters_acquire_connections_in_fifo_order() {
 
 mod reuse_safety {
     use super::*;
-    use shiguredo_postgres::pool::Pool;
+    use shiguredo_tokio_postgres::pool::Pool;
     use std::sync::Arc;
 
     /// アイドルに戻してから時間切れになった接続を即時取得でも貸し出さない。
@@ -1439,8 +1439,8 @@ mod reuse_safety {
 
 mod async_hooks {
     use super::*;
-    use shiguredo_postgres::error::Error;
-    use shiguredo_postgres::pool::Pool;
+    use shiguredo_tokio_postgres::error::Error;
+    use shiguredo_tokio_postgres::pool::Pool;
 
     /// 確立後フックで初期化 SQL を実行できることを確認する。
     #[tokio::test]
@@ -1536,7 +1536,7 @@ mod async_hooks {
 
 mod recycling {
     use super::*;
-    use shiguredo_postgres::pool::{ConnectionHook, RecyclingMethod};
+    use shiguredo_tokio_postgres::pool::{ConnectionHook, RecyclingMethod};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1825,7 +1825,7 @@ async fn test_lifo_shrinks_unused_idle_connections() {
 
 mod fast_acquire_path {
     use super::*;
-    use shiguredo_postgres::pool::{Pool, PooledConnection};
+    use shiguredo_tokio_postgres::pool::{Pool, PooledConnection};
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     use tokio::time::Instant;

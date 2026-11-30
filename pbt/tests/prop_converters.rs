@@ -6,9 +6,9 @@
 //! エンコード (to_bytes) とデコード (decoder_for) の往復が
 //! 元の値を保持することを検証する。
 
-use shiguredo_postgres_core::constants::oid;
-use shiguredo_postgres_core::converters::{IpNetwork, Value, decoder_for};
-use shiguredo_postgres_core::datetime::{Date, Interval, Time, Timestamp, Timestamptz};
+use shiguredo_postgres::constants::oid;
+use shiguredo_postgres::converters::{IpNetwork, Value, decoder_for};
+use shiguredo_postgres::datetime::{Date, Interval, Time, Timestamp, Timestamptz};
 use std::cell::Cell;
 
 /// 長さをサンプリングする。

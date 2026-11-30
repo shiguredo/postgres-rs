@@ -13,8 +13,8 @@
 mod helpers;
 
 use helpers::ScramServer;
-use shiguredo_postgres_core::auth::ScramClient;
-use shiguredo_postgres_core::error::Error;
+use shiguredo_postgres::auth::ScramClient;
+use shiguredo_postgres::error::Error;
 
 #[test]
 fn test_client_first_message_format() {

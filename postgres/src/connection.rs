@@ -1,1967 +1,3229 @@
 // Copyright 2026, Shiguredo Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! PostgreSQL 接続の tokio I/O 実装。
-//!
-//! sans I/O な状態機械 (内部実装) に対し、TCP/TLS/Unix ドメインソケット
-//! 接続、タイムアウト、読み書きを行う。
+//! PostgreSQL 接続を管理するモジュール。
 
-mod tls;
+pub mod auth;
+pub mod packet;
+pub mod result;
 
-use crate::batch::Batch;
-use crate::converters::Value;
+use crate::auth::ScramClient;
+use crate::connection::auth::AuthPhase;
+use crate::connection::packet::PacketStream;
+pub use crate::connection::result::{FeedResult, QueryResult, RowSet};
+use crate::constants::{backend, transaction_status};
+use crate::converters::{Converter, Value};
 use crate::error::{Error, Result};
-use shiguredo_postgres_core::connection::{AuthState, Connection as InnerConnection};
-
-// 以下は sans I/O 実装 (shiguredo_postgres_core) から再エクスポートした型。
-// 利用者は shiguredo_postgres クレートだけに依存すればよい。
-// ドキュメントは sans I/O 実装側のものが引き継がれる。
-pub use shiguredo_postgres_core::connection::{
-    ConnectOptions, Notification, PreparedStatement, QueryResult, SslMode, TlsVersion,
+use crate::protocol::{
+    CopyResponse, ErrorResponse, FieldDescription, NoticeResponse, NotificationResponse,
+    ParameterStatus, PostgresPacket, ReadyForQuery,
 };
-use std::collections::HashMap;
-use std::io;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
-use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
 
-/// キャンセル要求後の後始末に許す時間。
-const CANCEL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// デフォルトポート。
+pub const DEFAULT_PORT: u16 = 5432;
 
-/// 送信メッセージを 1 回の write にまとめる上限。
+/// デフォルトの最大メッセージサイズ。
 ///
-/// これを超えるメッセージ (COPY データなど) はコピーせず直接書き込む。
-const WRITE_COALESCE_LIMIT: usize = 64 * 1024;
+/// サーバーが送信できるメッセージサイズを制限して DoS を防ぐ。
+/// PostgreSQL の単一メッセージの理論上の上限は 1 GB だが、
+/// 現実的な利用ではこのサイズで十分。
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
-/// 1 回の read で受け取る最大バイト数。
-///
-/// shiguredo/lean の postgres-rs/Framing.lean にある chunkInvariant は、
-/// 任意の分割で読み取った場合も連結したバイト列を一括で走査した場合と
-/// 同じフレーム列になることを示す。
-/// つまりこの値はプロトコルの正しさに影響せず、性能だけのパラメータである。
-const READ_BUFFER_SIZE: usize = 4 * 1024;
-
-/// 最後に同期が確認された後のワイヤー状態。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WirePhase {
-    Idle,
-    Writing,
-    Reading,
-    Recovering,
-    Rows,
-    CopyIn,
-    CopyInFinished,
-    CopyOut,
-    CopyOutFinished,
+/// 接続オプション。
+#[derive(Clone)]
+pub struct ConnectOptions {
+    /// 接続先のホスト名または Unix ドメインソケットのディレクトリパス。
+    pub host: String,
+    /// 接続先のポート番号。
+    pub port: u16,
+    /// 認証に使うユーザー名。
+    pub user: String,
+    /// 認証に使うパスワードのバイト列。
+    pub password: Vec<u8>,
+    /// 接続するデータベース名。`None` の場合はユーザー名と同じ名前のデータベースを使う。
+    pub database: Option<String>,
+    /// 接続時にサーバーへ通知するアプリケーション名。
+    pub application_name: Option<String>,
+    /// 接続確立のタイムアウト。
+    pub connect_timeout: Duration,
+    /// SSL 接続モード。
+    pub ssl_mode: SslMode,
+    /// TCP キープアライブを使うかどうか。既定は `true`。
+    ///
+    /// Unix ドメインソケットの接続には関係しない。`false` の場合は
+    /// `keepalives_idle`、`keepalives_interval`、`keepalives_count` を指定できない。
+    pub keepalives: bool,
+    /// 無通信の状態が続いてからキープアライブを送り始めるまでの時間。
+    ///
+    /// `None` の場合は OS の既定値を使う。1 秒以上の秒単位で指定する。
+    /// Unix ドメインソケットの接続では指定できない。
+    pub keepalives_idle: Option<Duration>,
+    /// 応答のないキープアライブを再送するまでの間隔。
+    ///
+    /// `None` の場合は OS の既定値を使う。1 秒以上の秒単位で指定する。
+    /// Unix ドメインソケットの接続では指定できない。
+    pub keepalives_interval: Option<Duration>,
+    /// 接続が切れたと判断するまでに失ってよいキープアライブの数。
+    ///
+    /// `None` の場合は OS の既定値を使う。1 以上を指定する。
+    /// Unix ドメインソケットの接続では指定できない。
+    pub keepalives_count: Option<u32>,
+    /// 送信したデータの確認応答を待つ時間の上限 (`TCP_USER_TIMEOUT`)。
+    ///
+    /// 超えると接続を閉じる。`None` の場合は OS の既定値を使う。
+    /// 1 ミリ秒以上のミリ秒単位で指定する。Linux と Android でだけ使え、
+    /// ほかの OS や Unix ドメインソケットの接続では接続時にエラーになる。
+    pub tcp_user_timeout: Option<Duration>,
+    /// 開発用。`sslmode=disable` でローカル以外の TCP 接続を明示的に許可する。
+    ///
+    /// 通信は保護されない。平文パスワードと OAuth トークンはこの経路では送信しない。
+    pub allow_insecure_remote: bool,
+    /// CA 証明書のファイルパス。指定がない場合は OS 標準の証明書ストアを使う。
+    pub ssl_ca: Option<String>,
+    /// クライアント証明書のファイルパス。
+    pub ssl_cert: Option<String>,
+    /// クライアント秘密鍵のファイルパス。
+    pub ssl_key: Option<String>,
+    /// 許可する TLS の最小バージョン。既定は TLS 1.2 (libpq の既定と同じ)。
+    pub ssl_min_protocol_version: TlsVersion,
+    /// 許可する TLS の最大バージョン。`None` の場合は上限を設けない。
+    pub ssl_max_protocol_version: Option<TlsVersion>,
+    /// TLS の Server Name Indication (SNI) で接続先のホスト名を送るかどうか。既定は `true`。
+    ///
+    /// SNI のホスト名は暗号化されずに流れる。接続先が IP アドレスの場合は値によらず送らない。
+    pub ssl_sni: bool,
+    /// OAuth のアクセストークン。
+    ///
+    /// サーバーが OAUTHBEARER メカニズムを提供している場合に使う。
+    /// `Connection::connect_with_oauth` を使うと、トークンが拒否された
+    /// ときにトークンプロバイダから新しいトークンを取得して再接続する。
+    pub oauth_token: Option<String>,
+    /// 起動時にサーバーへ送るコマンドラインオプション (libpq の `options`)。
+    ///
+    /// `-c search_path=app -c statement_timeout=5s` のように、サーバーの設定を
+    /// `-c 名前=値` の形で並べる。値はそのままサーバーへ送り、空文字列は送らない。
+    /// サーバーはこの値を [`ConnectOptions::runtime_params`] より先に処理するため、
+    /// 同じ設定を両方で指定した場合は `runtime_params` の値が残る。
+    /// `client_encoding` と `DateStyle` は固定値を送るため、ここで変えても反映されない。
+    pub options: Option<String>,
+    /// 起動時にサーバーへ送る追加のパラメーター。
+    ///
+    /// `search_path`、`statement_timeout`、`TimeZone` などの設定を
+    /// 接続確立時に指定する。`user`、`database`、`application_name`、
+    /// `client_encoding`、`DateStyle`、`options`、`replication` は
+    /// 専用の設定か固定値があるため指定できない。
+    /// `_pq_.` で始まる名前はプロトコル拡張のために予約されているため指定できない。
+    /// 名前は重複を許さず、大文字と小文字を区別しない。
+    pub runtime_params: Vec<(String, String)>,
+    /// 受信を許可する 1 メッセージの最大サイズ (バイト)。
+    pub max_message_size: usize,
+    /// 上位の接続が保持するプリペアドステートメントキャッシュの上限。
+    ///
+    /// `0` の場合はキャッシュを使わず、無名ステートメントで実行する。
+    pub statement_cache_capacity: usize,
 }
 
-/// キャッシュする文と最終使用順。
-struct CachedStatement {
-    statement: PreparedStatement,
-    last_used: u64,
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 設定にはパスワードと OAuth トークンが含まれるため、ログに出せる項目を限定する。
+        f.debug_struct("ConnectOptions")
+            .field("port", &self.port)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_min_protocol_version", &self.ssl_min_protocol_version)
+            .field("ssl_max_protocol_version", &self.ssl_max_protocol_version)
+            .field("ssl_sni", &self.ssl_sni)
+            .field("allow_insecure_remote", &self.allow_insecure_remote)
+            .field("keepalives", &self.keepalives)
+            .field("keepalives_idle", &self.keepalives_idle)
+            .field("keepalives_interval", &self.keepalives_interval)
+            .field("keepalives_count", &self.keepalives_count)
+            .field("tcp_user_timeout", &self.tcp_user_timeout)
+            .field("max_message_size", &self.max_message_size)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("runtime_param_count", &self.runtime_params.len())
+            .finish_non_exhaustive()
+    }
 }
 
-/// 自動準備した文を特定するキー。
-///
-/// 同じ SQL でもパラメーターの型 OID が異なれば別の文になる。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct StatementKey {
-    sql: String,
-    parameter_oids: Vec<u32>,
-}
-
-impl StatementKey {
-    fn new(sql: &str, parameter_oids: &[u32]) -> Self {
+impl Default for ConnectOptions {
+    fn default() -> Self {
         Self {
-            sql: sql.to_string(),
-            parameter_oids: parameter_oids.to_vec(),
+            host: "localhost".to_string(),
+            port: DEFAULT_PORT,
+            user: String::new(),
+            password: Vec::new(),
+            database: None,
+            application_name: None,
+            options: None,
+            connect_timeout: Duration::from_secs(10),
+            ssl_mode: SslMode::VerifyFull,
+            keepalives: true,
+            keepalives_idle: None,
+            keepalives_interval: None,
+            keepalives_count: None,
+            tcp_user_timeout: None,
+            allow_insecure_remote: false,
+            ssl_ca: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_min_protocol_version: TlsVersion::Tls12,
+            ssl_max_protocol_version: None,
+            ssl_sni: true,
+            oauth_token: None,
+            runtime_params: Vec::new(),
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            statement_cache_capacity: 128,
         }
     }
 }
 
-/// 接続の状態を表すストリーム。
-enum ConnectionStream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-    Unix(UnixStream),
-}
+impl ConnectOptions {
+    /// DNS やネットワークを経由しない開発接続かどうか。
+    fn is_local_endpoint(&self) -> bool {
+        self.host.starts_with('/')
+            || self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
 
-/// キャンセル要求の接続先。
-#[derive(Debug, Clone, Copy)]
-enum CancelTarget {
-    /// TCP 接続。TLS を使うかどうかも保持する。
-    Tcp {
-        /// 元の接続が確立したピアのアドレス。
-        addr: std::net::SocketAddr,
-        /// 元の接続が TLS を使っていたかどうか。
-        tls: bool,
-    },
-    /// Unix ドメインソケット。接続先は [`ConnectOptions`] から求める。
-    Unix,
-}
-
-/// 実行中のクエリをキャンセルするためのトークン。
-///
-/// 元の接続から独立して保持でき、別のタスクから実行中のクエリをキャンセルできる。
-/// キャンセル要求は新しい接続で送るため、元の接続を借りたままでも使える。
-/// 対象のクエリは元の接続側でエラーになる。
-///
-/// トークンは [`Connection::cancel_token`] で作る。
-/// 接続が閉じた後にキャンセルしても、サーバーは対象のバックエンドを
-/// 見つけられないため何も起きない。
-#[derive(Clone, Debug)]
-pub struct CancelToken {
-    options: ConnectOptions,
-    target: CancelTarget,
-    process_id: u32,
-    secret_key: u32,
-}
-
-impl CancelToken {
-    /// キャンセル要求を送信する。
+    /// TCP キープアライブと `tcp_user_timeout` の設定を検証する。
     ///
-    /// 元の接続と同じピアへ接続し、同じ TLS の設定でハンドシェイクする。
-    /// 平文への降格は行わない。
-    /// サーバーが接続を閉じるまで待ち、応答本文が届いた場合はエラーを返す。
-    pub async fn cancel(&self) -> Result<()> {
-        fn io_error(error: io::Error) -> Error {
-            Error::operational(format!("Cancel request transport failed: {error}"))
-        }
-        // DNS を引き直さず、元の接続と同じピアへ接続する。
-        let mut stream = match self.target {
-            CancelTarget::Tcp { addr, tls } => {
-                let mut plain = TcpStream::connect(addr).await.map_err(io_error)?;
-                // libpq と同じく、キャンセル要求の接続にも同じ TCP の設定を使う。
-                configure_tcp(&plain, &self.options)?;
-                if tls {
-                    plain
-                        .write_all(&crate::protocol::ssl_request_message())
-                        .await
-                        .map_err(io_error)?;
-                    if plain.read_u8().await.map_err(io_error)? != b'S' {
-                        return Err(Error::operational(
-                            "Server rejected TLS for the cancel request",
-                        ));
-                    }
-                    establish_tls(plain, &self.options).await?
-                } else {
-                    ConnectionStream::Plain(plain)
-                }
-            }
-            CancelTarget::Unix => connect_stream(&self.options).await?,
-        };
-        let message = crate::protocol::cancel_request_message(self.process_id, self.secret_key);
-        stream.write_all(&message).await.map_err(io_error)?;
-        stream.flush().await.map_err(io_error)?;
-        // キャンセル専用接続に応答の本文はない。EOF は処理済みを表すが、
-        // 対象クエリにキャンセルが効いたかまでは分からない。
-        if stream.read(&mut [0]).await.map_err(io_error)? != 0 {
-            return Err(Error::operational(
-                "Unexpected response to the cancel request",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// OAuth トークンプロバイダ。
-///
-/// 認証フロー中にトークンが拒否されたときに新しいトークンを返す。
-/// プール内で接続が別タスクに渡されるため `Send` である必要がある。
-type OAuthTokenProvider = Box<
-    dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
-        + Send,
->;
-
-impl ConnectionStream {
-    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf).await,
-            Self::Tls(s) => s.read(buf).await,
-            Self::Unix(s) => s.read(buf).await,
-        }
-    }
-
-    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.write_all(data).await,
-            Self::Tls(s) => s.write_all(data).await,
-            Self::Unix(s) => s.write_all(data).await,
-        }
-    }
-
-    async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush().await,
-            Self::Tls(s) => s.flush().await,
-            Self::Unix(s) => s.flush().await,
-        }
-    }
-
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.shutdown().await,
-            Self::Tls(s) => s.shutdown().await,
-            Self::Unix(s) => s.shutdown().await,
-        }
-    }
-}
-
-/// PostgreSQL 接続。
-pub struct Connection {
-    inner: InnerConnection,
-    stream: Option<ConnectionStream>,
-    /// 受信ごとのヒープ確保を避けるため、接続内で使い回す。
-    read_buffer: Box<[u8; READ_BUFFER_SIZE]>,
-    /// 送信キューをまとめて書き込むためのバッファ。接続内で使い回す。
-    write_buffer: Vec<u8>,
-    /// 自動準備した文のみをキャッシュする。明示的に準備した文は利用者が管理する。
-    statement_cache: HashMap<StatementKey, CachedStatement>,
-    statement_clock: u64,
-    phase: WirePhase,
-    /// 現在の要求を送信する直前に観測した同期応答の番号。
-    request_ready_sequence: u64,
-    /// ワイヤー同期だけで安全に復帰できる要求か。文の準備・解放と COPY は復帰させない。
-    request_can_cancel: bool,
-    /// トランザクションが commit / rollback されずに破棄されたかどうか。
-    ///
-    /// 次の `begin()` でロールバックしてから開始する。
-    transaction_dirty: bool,
-    /// `next_row` で逐次取得している結果セットの列情報。
-    ///
-    /// 行ごとに複製しないよう最初の行で作って共有し、新しい要求の送信時に捨てる。
-    stream_fields: Option<Arc<[crate::protocol::FieldDescription]>>,
-}
-
-impl Connection {
-    /// 新規接続を確立する。
-    ///
-    /// TCP または Unix ドメインソケット接続、TLS ネゴシエーション (必要な場合)、
-    /// 認証、ReadyForQuery の受信までを行う。
-    ///
-    /// `host` が `/` で始まる場合は Unix ドメインソケットとして扱う。
-    /// ソケットファイルは libpq と同じく `<host>/.s.PGSQL.<port>` になる。
-    /// Unix ドメインソケットは `SslMode::Disabled` を明示して使う。
-    /// TCP の既定は証明書と接続先の名前を検証する TLS で、平文には切り替えない。
-    pub async fn connect(options: ConnectOptions) -> Result<Self> {
-        Self::connect_with_oauth(options, || async {
-            Err(Error::interface("OAuth token provider is not configured"))
-        })
-        .await
-    }
-
-    /// 新規接続を確立する (OAuth トークンプロバイダ付き)。
-    ///
-    /// サーバーが OAuth 認証 (OAUTHBEARER) を要求し、トークンが拒否された
-    /// 場合に `token_provider` から新しいトークンを取得して
-    /// 接続をやり直す。トークンの再取得は最大 3 回まで。
-    ///
-    /// `token_provider` は呼び出されるたびに新しいトークンを返す。
-    /// 初回のトークンは `ConnectOptions::oauth_token` に設定する。
-    pub async fn connect_with_oauth<F, Fut>(
-        options: ConnectOptions,
-        mut token_provider: F,
-    ) -> Result<Self>
-    where
-        F: FnMut() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<String>> + Send + 'static,
-    {
-        // 認証フローで使い回せるように Box 化する。
-        let mut provider: OAuthTokenProvider = Box::new(move || Box::pin(token_provider()));
-        let inner = InnerConnection::connect(options)?;
-        let stream = connect_stream(inner.options()).await?;
-        let mut conn = Self {
-            inner,
-            stream: Some(stream),
-            read_buffer: Box::new([0; READ_BUFFER_SIZE]),
-            write_buffer: Vec::new(),
-            statement_cache: HashMap::new(),
-            statement_clock: 0,
-            phase: WirePhase::Idle,
-            request_ready_sequence: 0,
-            request_can_cancel: false,
-            transaction_dirty: false,
-            stream_fields: None,
-        };
-
-        conn.authenticate(Some(&mut provider)).await?;
-
-        tracing::info!(
-            port = conn.inner.options().port,
-            server_version = conn.inner.server_version().unwrap_or("unknown"),
-            backend_pid = conn.inner.backend_process_id(),
-            "Connected to PostgreSQL server"
-        );
-        Ok(conn)
-    }
-
-    /// 認証フローを実行する。
-    ///
-    /// sans I/O の状態機械と連携して、
-    /// SSL 要求 → TLS アップグレード → スタートアップ →
-    /// 認証 → ReadyForQuery まで進める。
-    ///
-    /// 認証フェーズ全体に `connect_timeout` のタイムアウトを適用する。
-    /// サーバーが応答を返さない場合 (起動直後の一時サーバーへの接続等) に
-    /// 永久にブロックするのを防ぐ。libpq の `connect_timeout` と同じ挙動。
-    ///
-    /// OAuth 認証でトークンが拒否された場合は `token_provider` から
-    /// 新しいトークンを取得して接続をやり直す。
-    async fn authenticate(
-        &mut self,
-        token_provider: Option<&mut OAuthTokenProvider>,
-    ) -> Result<()> {
-        let timeout_duration = self.inner.options().connect_timeout;
-        tokio::time::timeout(timeout_duration, self.authenticate_inner(token_provider))
-            .await
-            .map_err(|_| {
-                Error::operational(format!(
-                    "Authentication timeout after {:?}",
-                    timeout_duration
-                ))
-            })?
-    }
-
-    /// OAuth トークンの再取得の上限回数。
-    const MAX_OAUTH_RETRIES: u32 = 3;
-
-    /// 認証の試行結果。
-    async fn authenticate_inner(
-        &mut self,
-        mut token_provider: Option<&mut OAuthTokenProvider>,
-    ) -> Result<()> {
-        let mut oauth_retries = 0;
-        loop {
-            match self.authenticate_attempt().await {
-                Ok(()) => return Ok(()),
-                Err(Error::NeedOAuthToken) => {
-                    oauth_retries += 1;
-                    if oauth_retries > Self::MAX_OAUTH_RETRIES {
-                        return Err(Error::operational(format!(
-                            "OAuth authentication failed after {} attempts",
-                            Self::MAX_OAUTH_RETRIES
-                        )));
-                    }
-                    let provider = token_provider.as_deref_mut().ok_or_else(|| {
-                        Error::interface(
-                            "The server rejected the OAuth token but no token provider is configured",
-                        )
-                    })?;
-                    let token = provider()
-                        .await
-                        .map_err(|_| Error::operational("Failed to obtain an OAuth token"))?;
-                    tracing::debug!(
-                        attempt = oauth_retries,
-                        "OAuth token rejected, retrying with a new token"
-                    );
-                    // サーバーは同一接続での再認証を受け付けないため
-                    // (RFC 7628 では kvsep 応答のみ)、接続を張り直す。
-                    let mut options = self.inner.options().clone();
-                    options.oauth_token = Some(token);
-                    let inner = InnerConnection::connect(options.clone())?;
-                    let stream = connect_stream(&options).await?;
-                    self.inner = inner;
-                    self.stream = Some(stream);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// 認証を 1 回試行する。
-    async fn authenticate_attempt(&mut self) -> Result<()> {
-        let mut state = self.inner.request_authentication_start()?;
-        let mut ssl_response = self.inner.options().ssl_mode != SslMode::Disabled;
-        loop {
-            match state {
-                AuthState::NeedRead => {
-                    // 1 回の read で複数メッセージが届いた場合に備え、
-                    // 受信キューが空のときだけ読み込む。
-                    if self.inner.is_recv_queue_empty() {
-                        if ssl_response {
-                            // PostgreSQL 18 §54.2.10 (将来変更される可能性がある)。
-                            // TLS ハンドシェイク前の平文を認証応答に混ぜない。
-                            self.pump_read_limited(1).await?;
-                        } else {
-                            self.pump_read().await?;
-                        }
-                    }
-                    ssl_response = false;
-                    state = self.inner.request_authentication_continue()?;
-                }
-                AuthState::Send => {
-                    self.pump_write().await?;
-                    state = AuthState::NeedRead;
-                }
-                AuthState::Success => return Ok(()),
-            }
-            if self.inner.needs_tls_upgrade() {
-                self.upgrade_to_tls().await?;
-                self.inner.set_secure(true);
-                state = self.inner.request_authentication_send_startup()?;
-            }
-        }
-    }
-
-    /// 平文ストリームを TLS ストリームにアップグレードする。
-    async fn upgrade_to_tls(&mut self) -> Result<()> {
-        let stream = self
-            .stream
-            .take()
-            .ok_or_else(|| Error::interface("No stream to upgrade"))?;
-        let plain = match stream {
-            ConnectionStream::Plain(s) => s,
-            ConnectionStream::Tls(_) => {
-                return Err(Error::interface("Already TLS"));
-            }
-            ConnectionStream::Unix(_) => {
-                return Err(Error::interface(
-                    "TLS upgrade is not supported on Unix domain sockets",
-                ));
-            }
-        };
-
-        self.stream = Some(establish_tls(plain, self.inner.options()).await?);
-        Ok(())
-    }
-
-    /// 送信キューの内容をすべて書き込む。
-    ///
-    /// 拡張クエリでは Bind / Describe / Execute / Sync を別メッセージとして
-    /// 積むため、そのまま書くと 1 クエリで 4 回の write が発生する。
-    /// 小さなメッセージは 1 回の write にまとめ、システムコールを減らす。
-    /// フレームの境界はバイト列に埋め込まれているため、書き込みの分割・結合は
-    /// 受信側の走査結果を変えない (shiguredo/lean の Framing.lean の chunkInvariant)。
-    async fn pump_write(&mut self) -> Result<()> {
-        let Some(first) = self.inner.pop_send_queue() else {
-            self.flush().await?;
-            return Ok(());
-        };
-        let Some(second) = self.inner.pop_send_queue() else {
-            // メッセージが 1 つだけならコピーせずにそのまま書く。
-            self.write_all(&first).await?;
-            self.flush().await?;
-            return Ok(());
-        };
-
-        self.write_buffer.clear();
-        if first.len() >= WRITE_COALESCE_LIMIT {
-            self.write_all(&first).await?;
-        } else {
-            self.write_buffer.extend_from_slice(&first);
-        }
-        if second.len() >= WRITE_COALESCE_LIMIT {
-            self.flush_write_buffer().await?;
-            self.write_all(&second).await?;
-        } else {
-            if self.write_buffer.len() + second.len() > WRITE_COALESCE_LIMIT {
-                self.flush_write_buffer().await?;
-            }
-            self.write_buffer.extend_from_slice(&second);
-        }
-
-        while let Some(data) = self.inner.pop_send_queue() {
-            // 大きなメッセージはコピーせず、そのまま書く。
-            if data.len() >= WRITE_COALESCE_LIMIT {
-                self.flush_write_buffer().await?;
-                self.write_all(&data).await?;
-                continue;
-            }
-            if self.write_buffer.len() + data.len() > WRITE_COALESCE_LIMIT {
-                self.flush_write_buffer().await?;
-            }
-            self.write_buffer.extend_from_slice(&data);
-        }
-        self.flush_write_buffer().await?;
-        self.flush().await?;
-        Ok(())
-    }
-
-    /// まとめた送信バッファを書き出す。
-    async fn flush_write_buffer(&mut self) -> Result<()> {
-        if self.write_buffer.is_empty() {
-            return Ok(());
-        }
-        // self を可変借用したままバッファを渡せないため、一度取り出して戻す。
-        // 容量はそのまま残るので、次の要求で確保し直さない。
-        let mut buffer = std::mem::take(&mut self.write_buffer);
-        let result = self.write_all(&buffer).await;
-        buffer.clear();
-        self.write_buffer = buffer;
-        result
-    }
-
-    /// サーバーからデータを読み込み、内部の受信バッファに供給する。
-    ///
-    /// 受信バッファに完全なメッセージが蓄積されるまで繰り返し読み込む。
-    async fn pump_read(&mut self) -> Result<()> {
-        self.pump_read_limited(self.read_buffer.len()).await
-    }
-
-    async fn pump_read_limited(&mut self, limit: usize) -> Result<()> {
-        loop {
-            let read = match self.stream.as_mut() {
-                Some(stream) => stream.read(&mut self.read_buffer[..limit]).await,
-                None => return Err(Error::interface("No stream available")),
-            };
-            let n = match read {
-                Ok(0) => {
-                    self.force_close();
-                    return Err(Error::operational(
-                        "Lost connection to PostgreSQL server during query",
-                    ));
-                }
-                Ok(n) => n,
-                Err(e) => {
-                    self.force_close();
-                    return Err(Error::operational(format!(
-                        "Lost connection to PostgreSQL server during query ({})",
-                        e
-                    )));
-                }
-            };
-            tracing::debug!(n, "pump_read received");
-            let added = match self.inner.feed_bytes(&self.read_buffer[..n]) {
-                Ok(added) => added,
-                Err(error) => {
-                    self.force_close();
-                    return Err(error);
-                }
-            };
-            if added > 0 {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        match self.stream.as_mut() {
-            Some(stream) => stream.write_all(data).await,
-            None => {
-                return Err(Error::interface("No stream available"));
-            }
-        }
-        .map_err(|e| {
-            self.force_close();
-            Error::operational(format!("Failed to write to PostgreSQL server ({})", e))
-        })
-    }
-
-    async fn flush(&mut self) -> Result<()> {
-        match self.stream.as_mut() {
-            Some(stream) => stream.flush().await,
-            None => {
-                return Err(Error::interface("No stream available"));
-            }
-        }
-        .map_err(|e| {
-            self.force_close();
-            Error::operational(format!("Failed to flush to PostgreSQL server ({})", e))
-        })
-    }
-
-    /// 新しい要求を始める。ストリーム行の読み残しだけは安全に回収できる。
-    async fn ensure_idle(&mut self) -> Result<()> {
-        if !self.is_open() {
-            return Err(Error::interface("Connection is closed"));
-        }
-        match self.phase {
-            WirePhase::Idle => Ok(()),
-            WirePhase::Rows => self.finish_rows().await,
-            WirePhase::CopyIn
-            | WirePhase::CopyInFinished
-            | WirePhase::CopyOut
-            | WirePhase::CopyOutFinished => Err(Error::interface("COPY is still in progress")),
-            WirePhase::Writing | WirePhase::Reading | WirePhase::Recovering => {
-                self.force_close();
-                Err(Error::interface(
-                    "Connection was interrupted before synchronization",
-                ))
-            }
-        }
-    }
-
-    /// 要求をキューに積んでから、最初の await より先に書き込み中と記録する。
-    async fn start_request<F>(&mut self, can_cancel: bool, send: F) -> Result<()>
-    where
-        F: FnOnce(&mut InnerConnection) -> Result<()>,
-    {
-        self.ensure_idle().await?;
-        send(&mut self.inner)?;
-        self.write_request(can_cancel).await
-    }
-
-    /// 新しい要求の同期番号を記録して送信する。
-    async fn write_request(&mut self, can_cancel: bool) -> Result<()> {
-        self.request_ready_sequence = self.inner.ready_sequence();
-        self.request_can_cancel = can_cancel;
-        // 逐次取得の列情報は要求ごとに異なるため、前の要求のものを使わない。
-        self.stream_fields = None;
-        self.write_pending().await
-    }
-
-    /// 新しい要求または継続中の COPY フレームを書き切る。
-    async fn write_pending(&mut self) -> Result<()> {
-        self.phase = WirePhase::Writing;
-        self.pump_write().await?;
-        self.phase = WirePhase::Reading;
-        Ok(())
-    }
-
-    fn saw_ready(&self) -> bool {
-        self.request_ready_sequence != self.inner.ready_sequence()
-    }
-
-    /// 未読の応答を捨て、現在の要求に対応する ReadyForQuery を確認する。
-    async fn recover_ready(&mut self) -> Result<()> {
-        self.phase = WirePhase::Recovering;
-        if !self.saw_ready() {
-            self.read_until(InnerConnection::drain_to_ready).await?;
-        }
-        if !self.saw_ready() {
-            return Err(Error::internal("Missing ReadyForQuery during recovery"));
-        }
-        self.phase = WirePhase::Idle;
-        Ok(())
-    }
-
-    /// 結果を公開する前に、同期済みか明示的に継続可能な段階かを確定する。
-    async fn finish_response<T>(
-        &mut self,
-        result: Result<T>,
-        continuation: WirePhase,
-    ) -> Result<T> {
-        if self.saw_ready() {
-            self.phase = WirePhase::Idle;
-            return result;
-        }
-        match result {
-            Ok(value) if continuation != WirePhase::Idle => {
-                self.phase = continuation;
-                Ok(value)
-            }
-            Ok(_) => {
-                self.force_close();
-                Err(Error::internal("Missing ReadyForQuery after response"))
-            }
-            Err(error) => {
-                // 正常なサーバーエラーには同期応答が続く。ローカルエラーでは
-                // プロトコル上の位置を確定できないため、この接続を閉じる。
-                if error.code().is_none_or(str::is_empty) || self.recover_ready().await.is_err() {
-                    self.force_close();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    fn require_phase(&self, expected: WirePhase) -> Result<()> {
-        if !self.is_open() {
-            return Err(Error::interface("Connection is closed"));
-        }
-        if self.phase != expected {
+    /// libpq は Unix ドメインソケットや `keepalives=0` のときに調整値を黙って無視するが、
+    /// 指定が効かない組み合わせは誤りとしてエラーにする。値はソケットオプションに
+    /// 渡す単位 (秒またはミリ秒) の整数で、C の `int` に収まる範囲に限る。
+    fn validate_tcp_settings(&self) -> Result<()> {
+        let tuned = self.keepalives_idle.is_some()
+            || self.keepalives_interval.is_some()
+            || self.keepalives_count.is_some();
+        if self.host.starts_with('/') && (tuned || self.tcp_user_timeout.is_some()) {
             return Err(Error::interface(
-                "Operation is not valid in the current connection state",
+                "TCP keepalive and tcp_user_timeout settings cannot be used with Unix domain sockets",
             ));
         }
-        Ok(())
-    }
-
-    /// 読み込みが `NeedMoreData` で中断した場合は受信してから再試行する。
-    async fn read_until<T, F>(&mut self, read: F) -> Result<T>
-    where
-        F: Fn(&mut InnerConnection) -> Result<T>,
-    {
-        loop {
-            match read(&mut self.inner) {
-                Ok(value) => return Ok(value),
-                Err(Error::NeedMoreData) => self.pump_read().await?,
-                Err(e) => return Err(e),
+        if !self.keepalives && tuned {
+            return Err(Error::interface(
+                "keepalives_idle, keepalives_interval and keepalives_count require keepalives",
+            ));
+        }
+        let max = u64::from(i32::MAX.unsigned_abs());
+        for (name, value) in [
+            ("keepalives_idle", self.keepalives_idle),
+            ("keepalives_interval", self.keepalives_interval),
+        ] {
+            if let Some(value) = value
+                && (value.subsec_nanos() != 0 || value.as_secs() == 0 || value.as_secs() > max)
+            {
+                return Err(Error::interface(format!(
+                    "{name} must be a whole number of seconds between 1 and {max}"
+                )));
             }
         }
-    }
-
-    /// 結果セットを読み込む。
-    async fn read_query_result(&mut self, unbuffered: bool) -> Result<i64> {
-        loop {
-            match self.inner.read_query_result(unbuffered) {
-                Ok(affected) => return Ok(affected),
-                Err(Error::NeedMoreData) => self.pump_read().await?,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// クエリを実行する (単純クエリプロトコル)。
-    pub async fn query(&mut self, sql: &str, unbuffered: bool) -> Result<i64> {
-        tracing::debug!(unbuffered, "Executing query");
-        self.start_request(true, |inner| inner.send_query(sql))
-            .await?;
-        self.finish_query(unbuffered).await
-    }
-
-    /// バッファード結果の完了、または最初の行セットの読み出し開始を確定する。
-    async fn finish_query(&mut self, unbuffered: bool) -> Result<i64> {
-        let result = self.read_query_result(unbuffered).await;
-        let continuation = if unbuffered {
-            WirePhase::Rows
-        } else {
-            WirePhase::Idle
-        };
-        self.finish_response(result, continuation).await
-    }
-
-    /// パラメーター付きクエリを実行する (拡張クエリプロトコル)。
-    ///
-    /// 自動準備する文は `statement_cache_capacity` 件まで保持する。
-    /// 容量が 0 の場合は `execute_uncached` と同じ動作になる。
-    /// キャッシュ済みの文が Bind 完了前に失効し、接続が同期済みかつ
-    /// トランザクション外であれば、一度だけ再準備して実行する。
-    pub async fn execute(&mut self, sql: &str, args: &[Value], unbuffered: bool) -> Result<i64> {
-        self.execute_with_types(sql, &[], args, unbuffered).await
-    }
-
-    /// パラメーターの型 OID を明示してクエリを実行する (拡張クエリプロトコル)。
-    ///
-    /// `$1` の型が SQL の文脈だけでは決まらない場合に使う。
-    /// `parameter_oids` の要素数は `args` の要素数と一致する必要がある。
-    /// 同じ SQL でも型 OID が異なる場合は別の文としてキャッシュする。
-    pub async fn execute_typed(
-        &mut self,
-        sql: &str,
-        parameter_oids: &[u32],
-        args: &[Value],
-        unbuffered: bool,
-    ) -> Result<i64> {
-        self.execute_with_types(sql, parameter_oids, args, unbuffered)
-            .await
-    }
-
-    /// 型 OID の指定を伴う実行の本体。
-    async fn execute_with_types(
-        &mut self,
-        sql: &str,
-        parameter_oids: &[u32],
-        args: &[Value],
-        unbuffered: bool,
-    ) -> Result<i64> {
-        if !parameter_oids.is_empty() && parameter_oids.len() != args.len() {
+        if let Some(count) = self.keepalives_count
+            && (count == 0 || u64::from(count) > max)
+        {
             return Err(Error::interface(format!(
-                "Parameter type count mismatch: expected {}, got {}",
-                args.len(),
-                parameter_oids.len()
+                "keepalives_count must be between 1 and {max}"
             )));
         }
-        if self.inner.options().statement_cache_capacity == 0 {
-            if parameter_oids.is_empty() {
-                return self.execute_uncached(sql, args, unbuffered).await;
-            }
-            return self
-                .execute_uncached_typed(sql, parameter_oids, args, unbuffered)
-                .await;
-        }
-        let key = StatementKey::new(sql, parameter_oids);
-        self.ensure_idle().await?;
-        self.cache_statement(&key, args.len()).await?;
-        let result = self.execute_cached(&key, args, unbuffered).await;
-        let invalidated_before_execution = result.as_ref().err().is_some_and(|error| {
-            matches!(error.code(), Some("26000" | "0A000")) && !self.inner.bind_complete_seen()
-        });
-        if invalidated_before_execution
-            && self.is_open()
-            && self.phase == WirePhase::Idle
-            && self.transaction_status() == crate::constants::transaction_status::IDLE
+        if let Some(timeout) = self.tcp_user_timeout
+            && (timeout.subsec_nanos() % 1_000_000 != 0
+                || timeout.as_millis() == 0
+                || timeout.as_millis() > u128::from(max))
         {
-            // Close は存在しなくなった文名に対しても安全に完了する。
-            self.evict_statement(&key).await?;
-            self.cache_statement(&key, args.len()).await?;
-            return self.execute_cached(&key, args, unbuffered).await;
+            return Err(Error::interface(format!(
+                "tcp_user_timeout must be a whole number of milliseconds between 1 and {max}"
+            )));
         }
-        result
+        Ok(())
     }
 
-    /// 名前付きステートメントを作らず、パースから実行までを 1 往復で送信する。
+    /// 起動時に送る追加パラメーターを検証する。
     ///
-    /// 既存のキャッシュを参照せず、実行結果もキャッシュに追加しない。
-    pub async fn execute_uncached(
-        &mut self,
-        sql: &str,
-        args: &[Value],
-        unbuffered: bool,
-    ) -> Result<i64> {
-        self.start_request(true, |inner| inner.send_execute(sql, args))
-            .await?;
-        self.finish_query(unbuffered).await
-    }
-
-    /// パラメーターの型 OID を明示し、キャッシュを使わずに実行する。
-    pub async fn execute_uncached_typed(
-        &mut self,
-        sql: &str,
-        parameter_oids: &[u32],
-        args: &[Value],
-        unbuffered: bool,
-    ) -> Result<i64> {
-        self.start_request(true, |inner| {
-            inner.send_execute_typed(sql, parameter_oids, args)
-        })
-        .await?;
-        self.finish_query(unbuffered).await
-    }
-
-    /// クエリを実行し、ちょうど 1 行を取得する。
-    ///
-    /// 0 行または 2 行以上を返した場合はエラーになる。
-    /// 0 行を許す場合は [`Connection::query_opt`] を使う。
-    pub async fn query_one(&mut self, sql: &str, args: &[Value]) -> Result<crate::row::Row> {
-        self.execute(sql, args, false).await?;
-        let (fields, rows) = self.take_result_rows()?;
-        let count = rows.len();
-        match count {
-            1 => Ok(crate::row::Row::new(
-                fields.into(),
-                rows.into_iter()
-                    .next()
-                    .expect("Rows has exactly one element as checked above"),
-            )),
-            0 => Err(Error::interface("Query returned no rows")),
-            _ => Err(Error::interface(format!(
-                "Query returned {count} rows but exactly one was expected"
-            ))),
-        }
-    }
-
-    /// クエリを実行し、0 行または 1 行を取得する。
-    ///
-    /// 2 行以上を返した場合はエラーになる。
-    pub async fn query_opt(
-        &mut self,
-        sql: &str,
-        args: &[Value],
-    ) -> Result<Option<crate::row::Row>> {
-        self.execute(sql, args, false).await?;
-        let (fields, rows) = self.take_result_rows()?;
-        let count = rows.len();
-        match count {
-            0 => Ok(None),
-            1 => Ok(Some(crate::row::Row::new(
-                fields.into(),
-                rows.into_iter()
-                    .next()
-                    .expect("Rows has exactly one element as checked above"),
-            ))),
-            _ => Err(Error::interface(format!(
-                "Query returned {count} rows but at most one was expected"
-            ))),
-        }
-    }
-
-    /// クエリを実行し、すべての行を取得する。
-    ///
-    /// 結果をすべて受信してから返す。行数を検査する場合は [`Connection::query_one`] か
-    /// [`Connection::query_opt`] を使う。大きな結果を 1 行ずつ処理する場合は、
-    /// `unbuffered = true` で実行して [`Connection::next_row`] を使う。
-    pub async fn query_all(&mut self, sql: &str, args: &[Value]) -> Result<Vec<crate::row::Row>> {
-        self.execute(sql, args, false).await?;
-        let (fields, rows) = self.take_result_rows()?;
-        // 列の情報は行ごとに複製せず、同じ結果セットの行で共有する。
-        let fields: Arc<[crate::protocol::FieldDescription]> = fields.into();
-        Ok(rows
-            .into_iter()
-            .map(|values| crate::row::Row::new(Arc::clone(&fields), values))
-            .collect())
-    }
-
-    /// 実行済みの結果セットを取り出し、フィールドと行に分ける。
-    fn take_result_rows(
-        &mut self,
-    ) -> Result<(Vec<crate::protocol::FieldDescription>, Vec<Vec<Value>>)> {
-        let result = self
-            .inner
-            .take_result()
-            .ok_or_else(|| Error::internal("Query result is not available"))?;
-        Ok((result.fields, result.rows))
-    }
-
-    /// 利用者が管理するステートメントを準備する。
-    ///
-    /// 文は作成元の接続に属する。不要になった文は `deallocate` で解放する。
-    pub async fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
-        self.start_request(false, |inner| inner.send_prepare(sql))
-            .await?;
-        let result = self.read_until(InnerConnection::read_prepare_result).await;
-        if result.is_err() && self.inner.parse_complete_seen() {
-            // Parse が成功していても、メタデータを確定できなかった文は管理できない。
-            self.force_close();
-            return result;
-        }
-        self.finish_response(result, WirePhase::Idle).await
-    }
-
-    /// パラメーターの型 OID を明示してステートメントを準備する。
-    ///
-    /// サーバーが返した型 OID が指定と異なる場合はエラーになる。
-    pub async fn prepare_typed(
-        &mut self,
-        sql: &str,
-        parameter_oids: &[u32],
-    ) -> Result<PreparedStatement> {
-        self.start_request(false, |inner| inner.send_prepare_typed(sql, parameter_oids))
-            .await?;
-        let result = self.read_until(InnerConnection::read_prepare_result).await;
-        let result = match result {
-            // 型を指定した場合だけ、サーバーが返した型と一致するか確認する。
-            // 指定がない場合はサーバーが推論した型をそのまま使う。
-            Ok(statement)
-                if !parameter_oids.is_empty() && statement.parameter_oids() != parameter_oids =>
-            {
-                // 指定と異なる型で準備された文は、呼び出し側の期待と一致しない。
-                let error = Error::interface(format!(
-                    "Prepared statement parameter types differ from the requested types: requested {:?}, got {:?}",
-                    parameter_oids,
-                    statement.parameter_oids()
-                ));
-                self.force_close();
-                Err(error)
+    /// 名前は空でなく、専用の設定や固定値を持つキーと重複してはならない。
+    /// プロトコル拡張のために予約された `_pq_.` で始まる名前も受け付けない。
+    /// 同じ名前が複数回指定された場合もエラーにする。
+    fn validate_runtime_params(&self) -> Result<()> {
+        const RESERVED: [&str; 7] = [
+            "user",
+            "database",
+            "application_name",
+            "client_encoding",
+            "datestyle",
+            "options",
+            "replication",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in &self.runtime_params {
+            if name.is_empty() {
+                return Err(Error::interface("Runtime parameter name must not be empty"));
             }
-            other => other,
-        };
-        if result.is_err() && self.inner.parse_complete_seen() {
-            // Parse が成功していても、メタデータを確定できなかった文は管理できない。
-            self.force_close();
-            return result;
+            // PostgreSQL 19 公式文書 §53.1.5 Protocol Extensions のとおり、`_pq_.` で始まる
+            // 名前は起動パラメーターではなくプロトコル拡張の要求になる。サーバーは未対応の拡張を
+            // NegotiateProtocolVersion で拒否するが、この実装は拡張を要求しないため、その応答を
+            // 受け付けない。判定は src/backend/tcop/backend_startup.c の ProcessStartupPacket と
+            // 同じく、大文字と小文字を区別する前方一致にする。
+            // 将来の版で拡張が定義された場合は、ここを見直す。
+            if name.starts_with("_pq_.") {
+                return Err(Error::interface(format!(
+                    "Runtime parameter `{}` is reserved for protocol extensions",
+                    name
+                )));
+            }
+            let normalized = name.to_ascii_lowercase();
+            if RESERVED.contains(&normalized.as_str()) {
+                return Err(Error::interface(format!(
+                    "Runtime parameter `{}` is reserved",
+                    name
+                )));
+            }
+            if !seen.insert(normalized) {
+                return Err(Error::interface(format!(
+                    "Runtime parameter `{}` is specified more than once",
+                    name
+                )));
+            }
         }
-        self.finish_response(result, WirePhase::Idle).await
+        Ok(())
     }
 
-    /// 同じ接続で準備したステートメントを実行する。
+    /// libpq 形式の接続文字列から接続オプションを構築する。
     ///
-    /// 明示的に準備した文は自動で再準備しない。失効時には準備し直す。
-    pub async fn execute_prepared(
-        &mut self,
-        statement: &PreparedStatement,
-        args: &[Value],
-        unbuffered: bool,
-    ) -> Result<i64> {
-        self.check_statement_owner(statement)?;
-        self.start_request(true, |inner| inner.send_execute_prepared(statement, args))
-            .await?;
-        self.finish_query(unbuffered).await
+    /// 形式は `key=value` のペアを空白区切りで並べたもの。
+    /// 値は単一引用符で囲むことができ、引用符内では
+    /// バックスラッシュによるエスケープと `''` による引用符の表現が使える。
+    ///
+    /// 対応するキー:
+    /// `host` / `port` / `dbname` / `database` / `user` / `password` /
+    /// `application_name` / `connect_timeout` (秒) / `sslmode` /
+    /// `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` または `1`) /
+    /// `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` または `TLSv1.3`) /
+    /// `allow_insecure_remote` (`true` または `false`) /
+    /// `keepalives` (0 は無効、それ以外は有効) / `keepalives_idle` (秒) /
+    /// `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。
+    /// キープアライブの調整値と `tcp_user_timeout` の 0 は OS の既定値を表す。
+    /// 未対応のキーは黙って無視せずエラーにする。
+    /// `options` (起動時のコマンドラインオプション) も指定できる。
+    /// 追加の起動パラメーター ([`ConnectOptions::runtime_params`]) は
+    /// 接続文字列では指定できない。API から設定するか、`options` に `-c` で指定する。
+    pub fn from_conninfo(conninfo: &str) -> Result<Self> {
+        let mut options = Self::default();
+        for (key, value) in parse_conninfo(conninfo)? {
+            options.set_option(&key, value, OptionSource::ConnInfo)?;
+        }
+        Ok(options)
     }
 
-    /// 同じ接続で明示的に準備した文をサーバー側で解放する。
-    pub async fn deallocate(&mut self, statement: &PreparedStatement) -> Result<()> {
-        self.check_statement_owner(statement)?;
-        self.deallocate_name(statement.name()).await
+    /// `postgres://` または `postgresql://` 形式の URL から接続オプションを構築する。
+    ///
+    /// 形式は `postgres://[user[:password]@][host][:port][/dbname][?query]`。
+    /// クエリ文字列には conninfo と同じキー (`sslmode` 等) を指定できる。
+    /// `?host=/path` で Unix ドメインソケットのディレクトリを指定できる。
+    ///
+    /// libpq の接続文字列の仕様に基づく。
+    /// <https://www.postgresql.org/docs/current/libpq-connect.html>
+    pub fn from_url(url: &str) -> Result<Self> {
+        let rest = url
+            .strip_prefix("postgres://")
+            .or_else(|| url.strip_prefix("postgresql://"))
+            .ok_or_else(|| Error::interface("Invalid PostgreSQL URL scheme"))?;
+
+        // ユーザー情報の区切りは authority の中だけで解釈する。
+        let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (userinfo, authority) = match authority.split_once('@') {
+            Some((userinfo, authority)) => (Some(userinfo), authority),
+            None => (None, authority),
+        };
+        let tail = tail.strip_prefix('/').unwrap_or(tail);
+        let (path, query) = match tail.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (tail, None),
+        };
+
+        let mut options = Self::default();
+        if let Some(userinfo) = userinfo {
+            let (user, password) = match userinfo.split_once(':') {
+                Some((user, password)) => (user, Some(password)),
+                None => (userinfo, None),
+            };
+            options.user = percent_decode(user)?;
+            if let Some(password) = password {
+                options.password = percent_decode(password)?.into_bytes();
+            }
+        }
+        if !authority.is_empty() {
+            let (host, port) = parse_url_authority(authority)?;
+            if let Some(host) = host {
+                options.host = percent_decode(&host)?;
+            }
+            if let Some(port) = port {
+                options.port = port;
+            }
+        }
+        if !path.is_empty() {
+            options.database = Some(percent_decode(path)?);
+        }
+        if let Some(query) = query {
+            for (key, value) in parse_url_query(query)? {
+                options.set_option(&key, value, OptionSource::Url)?;
+            }
+        }
+        Ok(options)
     }
 
-    fn check_statement_owner(&self, statement: &PreparedStatement) -> Result<()> {
-        if self.inner.owns_statement(statement) {
-            Ok(())
+    /// 接続文字列または URL のクエリ文字列で指定された 1 つのキーを設定する。
+    ///
+    /// 2 つの形式で受け付けるキーと値の解釈をそろえるため、ここにまとめる。
+    /// 未対応のキーは黙って無視せずエラーにする。
+    fn set_option(&mut self, key: &str, value: String, source: OptionSource) -> Result<()> {
+        match key {
+            "host" => self.host = value,
+            "port" => {
+                self.port = value
+                    .parse()
+                    .map_err(|_| Error::interface(format!("Invalid port in {}", source.name())))?
+            }
+            "dbname" | "database" => self.database = Some(value),
+            "user" => self.user = value,
+            "password" => self.password = value.into_bytes(),
+            "application_name" => self.application_name = Some(value),
+            "options" => self.options = Some(value),
+            "connect_timeout" => {
+                let seconds: u64 = value.parse().map_err(|_| {
+                    Error::interface(format!("Invalid connect_timeout in {}", source.name()))
+                })?;
+                self.connect_timeout = Duration::from_secs(seconds);
+            }
+            "sslmode" => self.ssl_mode = SslMode::from_str(&value)?,
+            "allow_insecure_remote" => {
+                self.allow_insecure_remote = value
+                    .parse()
+                    .map_err(|_| Error::interface("allow_insecure_remote must be true or false"))?
+            }
+            "sslrootcert" => self.ssl_ca = Some(value),
+            "sslcert" => self.ssl_cert = Some(value),
+            "sslkey" => self.ssl_key = Some(value),
+            // PostgreSQL 19 文書 §31.1.2 Parameter Key Words のとおり、sslsni は 1 で有効、0 で無効にする。
+            // libpq は先頭が 1 かどうかだけを見るが、ここでは 0 と 1 以外をエラーにする。
+            // TLS のバージョンは空文字列を指定なしとして扱う (fe-connect.c の sslVerifyProtocolVersion)。
+            // 将来 libpq の解釈が変わった場合はここを見直す。
+            "sslsni" => {
+                self.ssl_sni = match value.as_str() {
+                    "1" => true,
+                    "0" => false,
+                    _ => {
+                        return Err(Error::interface(format!(
+                            "Invalid sslsni in {}",
+                            source.name()
+                        )));
+                    }
+                }
+            }
+            "ssl_min_protocol_version" => {
+                self.ssl_min_protocol_version = if value.is_empty() {
+                    TlsVersion::Tls12
+                } else {
+                    TlsVersion::from_str(&value)?
+                }
+            }
+            "ssl_max_protocol_version" => {
+                self.ssl_max_protocol_version = if value.is_empty() {
+                    None
+                } else {
+                    Some(TlsVersion::from_str(&value)?)
+                }
+            }
+            // PostgreSQL 19 文書 §31.1.2 Parameter Key Words のとおり、keepalives は整数で
+            // 0 以外を有効とし、ほかの 4 つは 0 を OS の既定値として扱う。単位は
+            // keepalives_idle と keepalives_interval が秒、tcp_user_timeout がミリ秒。
+            // libpq は負の値を 0 と同じに扱うが、ここでは指定の誤りとしてエラーにする。
+            // 将来 libpq の解釈が変わった場合はここを見直す。
+            "keepalives" => {
+                let value: i32 = value.parse().map_err(|_| {
+                    Error::interface(format!("Invalid keepalives in {}", source.name()))
+                })?;
+                self.keepalives = value != 0;
+            }
+            "keepalives_idle" => {
+                self.keepalives_idle = parse_tcp_setting(key, &value, source)?
+                    .map(|seconds| Duration::from_secs(u64::from(seconds)))
+            }
+            "keepalives_interval" => {
+                self.keepalives_interval = parse_tcp_setting(key, &value, source)?
+                    .map(|seconds| Duration::from_secs(u64::from(seconds)))
+            }
+            "keepalives_count" => self.keepalives_count = parse_tcp_setting(key, &value, source)?,
+            "tcp_user_timeout" => {
+                self.tcp_user_timeout = parse_tcp_setting(key, &value, source)?
+                    .map(|millis| Duration::from_millis(u64::from(millis)))
+            }
+            _ => return Err(Error::interface(source.unsupported_message())),
+        }
+        Ok(())
+    }
+}
+
+/// TCP の設定値 (0 以上の整数) を解釈する。0 は OS の既定値を表す `None` にする。
+///
+/// 値の範囲は libpq と同じく C の `int` に収まる範囲とする。
+fn parse_tcp_setting(key: &str, value: &str, source: OptionSource) -> Result<Option<u32>> {
+    let value: i32 = value
+        .parse()
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| Error::interface(format!("Invalid {key} in {}", source.name())))?;
+    Ok((value > 0).then(|| value.unsigned_abs()))
+}
+
+/// 接続オプションを指定した文字列の形式。エラーメッセージの表記を分けるために使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionSource {
+    /// libpq 形式の接続文字列。
+    ConnInfo,
+    /// `postgres://` 形式の URL。
+    Url,
+}
+
+impl OptionSource {
+    /// エラーメッセージで使う形式の名前を返す。
+    fn name(self) -> &'static str {
+        match self {
+            Self::ConnInfo => "connection string",
+            Self::Url => "URL",
+        }
+    }
+
+    /// 未対応のキーを指定されたときのエラーメッセージを返す。
+    fn unsupported_message(self) -> &'static str {
+        match self {
+            Self::ConnInfo => "Unsupported connection option",
+            Self::Url => "Unsupported URL connection option",
+        }
+    }
+}
+
+/// libpq 形式の接続文字列を `(キー, 値)` のペアのリストに分解する。
+///
+/// 値は単一引用符で囲むことができ、引用符内ではバックスラッシュによる
+/// エスケープと `''` による引用符の表現が使える (libpq と同じ規則)。
+fn parse_conninfo(conninfo: &str) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let chars: Vec<char> = conninfo.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // 空白をスキップする。
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // キーは空白または = までの文字列。
+        let key_start = i;
+        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let key_end = i;
+        // `=` の前後の空白は省略できる (libpq と同じ)。
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' || key_end == key_start {
+            return Err(Error::interface("Invalid connection string"));
+        }
+        let key: String = chars[key_start..key_end].iter().collect();
+        i += 1;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        // 値は単一引用符付きまたは単一引用符なし。
+        let value = if i < chars.len() && chars[i] == '\'' {
+            i += 1;
+            let mut value = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '\'' => {
+                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            value.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    '\\' if i + 1 < chars.len() => {
+                        value.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    c => {
+                        value.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return Err(Error::interface("Invalid connection string"));
+            }
+            value
+        } else {
+            // 引用符なしの値でもバックスラッシュは次の文字をエスケープする。
+            let mut value = String::new();
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' if i + 1 < chars.len() => {
+                        value.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    '\\' => {
+                        return Err(Error::interface("Invalid connection string"));
+                    }
+                    c if c.is_whitespace() => break,
+                    c => {
+                        value.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            value
+        };
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
+/// URL の authority 部分 (`host[:port]` または `[IPv6]:port`) を分解する。
+fn parse_url_authority(authority: &str) -> Result<(Option<String>, Option<u16>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 アドレスは [::1]:5432 の形式で書かれる。
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| Error::interface("Invalid host in URL"))?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err(Error::interface("Invalid host in URL"));
+        }
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(
+                port.parse()
+                    .map_err(|_| Error::interface("Invalid port in URL"))?,
+            ),
+            None => None,
+        };
+        return Ok((Some(host.to_string()), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse()
+                .map_err(|_| Error::interface("Invalid port in URL"))?;
+            Ok((Some(host.to_string()), Some(port)))
+        }
+        None => Ok((Some(authority.to_string()), None)),
+    }
+}
+
+/// URL のクエリ文字列を `(キー, 値)` のペアのリストに分解する。
+///
+/// クエリ文字列をパーセントデコードする。
+///
+/// URI では `+` は空白ではなくリテラルのプラス記号として扱う。
+fn parse_url_query(query: &str) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| Error::interface("Invalid URL connection option"))?;
+        pairs.push((percent_decode(key)?, percent_decode(value)?));
+    }
+    Ok(pairs)
+}
+
+/// パーセントエンコードされた文字列をデコードする。
+fn percent_decode(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(Error::interface("Invalid percent encoding"));
+                }
+                let hi = hex_value(bytes[i + 1])
+                    .ok_or_else(|| Error::interface("Invalid percent encoding"))?;
+                let lo = hex_value(bytes[i + 2])
+                    .ok_or_else(|| Error::interface("Invalid percent encoding"))?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::interface("Invalid UTF-8 in URL"))
+}
+
+/// 16 進文字の値を返す。16 進文字でない場合は `None`。
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// TLS 接続ポリシー。
+///
+/// TLS を使うモードでは、接続に失敗しても平文には切り替えない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SslMode {
+    /// TLS を使用しない。通常は Unix ドメインソケット、`localhost` またはループバック IP に限る。
+    /// ローカル以外の開発環境では `ConnectOptions::allow_insecure_remote` も明示する。
+    Disabled,
+    /// TLS を必須とする。CA を明示した場合は信頼チェーンを検証する。接続先の名前は検証しない。
+    Required,
+    /// TLS を必須とし、証明書の信頼チェーンを検証する。接続先の名前は検証しない。
+    VerifyCa,
+    /// 既定。TLS を必須とし、証明書の信頼チェーンと接続先のホスト名または IP アドレスを検証する。
+    VerifyFull,
+}
+
+impl FromStr for SslMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "disable" => Ok(SslMode::Disabled),
+            "require" => Ok(SslMode::Required),
+            "verify-ca" => Ok(SslMode::VerifyCa),
+            "verify-full" => Ok(SslMode::VerifyFull),
+            _ => Err(Error::interface(
+                "Unsupported sslmode; use disable, require, verify-ca, or verify-full",
+            )),
+        }
+    }
+}
+
+/// TLS のプロトコルバージョン。
+///
+/// rustls が対応する TLS 1.2 と TLS 1.3 だけを扱う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlsVersion {
+    /// TLS 1.2。
+    Tls12,
+    /// TLS 1.3。
+    Tls13,
+}
+
+impl FromStr for TlsVersion {
+    type Err = Error;
+
+    /// libpq の ssl_min_protocol_version / ssl_max_protocol_version と同じ名前を受け付ける。
+    ///
+    /// 名前の大文字と小文字は区別しない。`TLSv1` と `TLSv1.1` はエラーにする。
+    fn from_str(s: &str) -> Result<Self> {
+        // PostgreSQL 19 の src/interfaces/libpq/fe-connect.c の sslVerifyProtocolVersion と同じく
+        // 大文字と小文字を区別せずに比べる。libpq は TLSv1 と TLSv1.1 も受け付けるが、rustls は
+        // TLS 1.2 より前に対応しないため、指定どおりにできないことをエラーで示す。
+        // 将来 libpq が受け付ける名前を変えた場合はここを見直す。
+        if s.eq_ignore_ascii_case("TLSv1.2") {
+            Ok(Self::Tls12)
+        } else if s.eq_ignore_ascii_case("TLSv1.3") {
+            Ok(Self::Tls13)
+        } else if s.eq_ignore_ascii_case("TLSv1") || s.eq_ignore_ascii_case("TLSv1.1") {
+            Err(Error::not_supported(
+                "TLS protocol versions older than TLSv1.2 are not supported",
+            ))
         } else {
             Err(Error::interface(
-                "Prepared statement belongs to another connection",
+                "Unsupported TLS protocol version; use TLSv1.2 or TLSv1.3",
             ))
         }
     }
+}
 
-    async fn deallocate_name(&mut self, name: &str) -> Result<()> {
-        self.start_request(false, |inner| inner.send_deallocate(name))
-            .await?;
-        let result = self
-            .read_until(InnerConnection::read_deallocate_result)
-            .await;
-        self.finish_response(result, WirePhase::Idle).await
+/// 認証状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthState {
+    /// サーバーからの応答を待つ。
+    NeedRead,
+    /// 送信すべきデータが send_queue に追加された。
+    Send,
+    /// 認証成功。
+    Success,
+}
+
+/// 非同期通知。
+///
+/// LISTEN 中のチャネルに NOTIFY が送られたときに受信する。
+#[derive(Debug, Clone)]
+pub struct Notification {
+    /// 通知を送ったバックエンドのプロセス ID。
+    pub process_id: u32,
+    /// チャネル名。
+    pub channel: String,
+    /// ペイロード。
+    pub payload: String,
+}
+
+/// COPY プロトコルの進行状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyPhase {
+    None,
+    In,
+    Out,
+}
+
+/// バッチクエリの結果読み込みの進行状態。
+///
+/// `NeedMoreData` で中断したときに保持され、再開に使う。
+#[derive(Debug)]
+enum BatchReadProgress {
+    /// まだ読み終わっていない結果のリスト。
+    Reading(Vec<Result<i64>>),
+    /// エラー応答後の読み飛ばしが中断した状態。
+    ///
+    /// `remaining` はエラーで実行されなかったステートメントの残り数。
+    AfterError {
+        results: Vec<Result<i64>>,
+        remaining: usize,
+    },
+}
+
+/// バッチクエリの行取得の進行状態。
+enum BatchRowProgress {
+    /// まだ読み終わっていない結果のリスト。
+    Reading(Vec<Result<QueryResult>>),
+    /// エラー応答後の読み飛ばしが中断した状態。
+    ///
+    /// `remaining` はエラーで実行されなかったステートメントの残り数。
+    AfterError {
+        results: Vec<Result<QueryResult>>,
+        remaining: usize,
+    },
+}
+
+/// プリペアドステートメント。準備した接続でのみ実行できる。
+#[derive(Debug, Clone)]
+pub struct PreparedStatement {
+    name: String,
+    sql: String,
+    parameter_oids: Vec<u32>,
+    fields: Vec<FieldDescription>,
+    owner: Arc<()>,
+}
+
+impl PreparedStatement {
+    /// サーバー上のステートメント名を返す。
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    async fn cache_statement(&mut self, key: &StatementKey, argument_count: usize) -> Result<()> {
-        if self.statement_cache.contains_key(key) {
+    /// ステートメントの SQL テキストを返す。
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// 準備時にサーバーが決めたパラメータの型 OID を返す。
+    pub fn parameter_oids(&self) -> &[u32] {
+        &self.parameter_oids
+    }
+
+    /// 結果のフィールド情報を返す。行を返さないステートメントでは空。
+    pub fn fields(&self) -> &[FieldDescription] {
+        &self.fields
+    }
+}
+
+/// Close と Sync に対する応答の読み込み状態。
+enum DeallocateReadProgress {
+    WaitingForClose,
+    WaitingForReady(Result<()>),
+}
+
+/// バッチ中の文の位置。途中の文はコマンド完了まで、最終文は同期まで読み取る。
+#[derive(Debug, Clone, Copy)]
+enum BatchPosition {
+    Intermediate,
+    Last,
+}
+
+/// エラー後に実行されなかったバッチステートメントの結果を埋める。
+fn finish_batch_after_error(mut results: Vec<Result<i64>>, remaining: usize) -> Vec<Result<i64>> {
+    for _ in 0..remaining {
+        results.push(Err(Error::internal(
+            "Batch statement was not executed because a previous statement failed",
+        )));
+    }
+    results
+}
+
+/// エラー後に実行されなかったバッチステートメントの結果 (行付き) を埋める。
+fn finish_batch_rows_after_error(remaining: usize) -> Vec<Result<QueryResult>> {
+    (0..remaining)
+        .map(|_| {
+            Err(Error::internal(
+                "Batch statement was not executed because a previous statement failed",
+            ))
+        })
+        .collect()
+}
+
+/// 行の復号の前提を崩す ParameterStatus を拒否する。
+///
+/// 行の値は UTF-8、日付・時刻は ISO 形式として復号する。そのため、
+/// `client_encoding` は UTF8 を、`DateStyle` は ISO の出力形式を示す値だけを受け付ける。
+/// どちらも起動時に固定しているが、`SET` で接続後に変更できる。
+/// 値は PostgreSQL と同じ規則で解釈する。サーバーは正規形を報告するが、
+/// 接続プーラーはクライアントが起動時に送った値をそのまま報告することがある。
+/// それ以外のパラメータは検査しない。
+fn check_session_parameter(status: &ParameterStatus) -> Result<()> {
+    // GUC 名は大文字と小文字を区別しない。
+    if status.name.eq_ignore_ascii_case("client_encoding")
+        && !client_encoding_is_utf8(&status.value)
+    {
+        return Err(Error::not_supported(format!(
+            "Unsupported client_encoding reported by the server: {:?} (only UTF8 is supported)",
+            status.value
+        )));
+    }
+    if status.name.eq_ignore_ascii_case("DateStyle") && !date_style_keeps_iso(&status.value) {
+        return Err(Error::not_supported(format!(
+            "Unsupported DateStyle reported by the server: {:?} (only ISO output is supported)",
+            status.value
+        )));
+    }
+    Ok(())
+}
+
+/// `client_encoding` の値が UTF8 を指すか。
+///
+/// PostgreSQL 18 の src/common/encnames.c の pg_char_to_encoding と同じく、
+/// 英数字以外を除いて小文字にした名前を別名表で引く。UTF8 になる別名は `utf8` と `unicode` だけ。
+/// 将来の PostgreSQL で別名表が変わった場合は、ここを見直す。
+fn client_encoding_is_utf8(value: &str) -> bool {
+    // 空の名前と NAMEDATALEN (64) バイト以上の名前は解決しない。
+    // ASCII 以外を含む名前は、英数字の判定がサーバーのロケールに依存するため受け付けない。
+    if value.is_empty() || value.len() >= 64 || !value.is_ascii() {
+        return false;
+    }
+    let cleaned: Vec<u8> = value
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    matches!(cleaned.as_slice(), b"utf8" | b"unicode")
+}
+
+/// `DateStyle` の出力形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateOutputStyle {
+    Iso,
+    Sql,
+    Postgres,
+    German,
+}
+
+/// `DateStyle` の日付順序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateFieldOrder {
+    Ymd,
+    Dmy,
+    Mdy,
+}
+
+/// `DateStyle` の値を構成する語。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateStyleWord {
+    Style(DateOutputStyle),
+    Order(DateFieldOrder),
+}
+
+/// `DateStyle` の値で、出力形式が ISO のまま保たれるか。
+///
+/// PostgreSQL 18 の src/backend/commands/variable.c の check_datestyle と同じく解釈する。
+/// 出力形式の語がない値は現在の形式を保つ。ISO 以外の形式を報告された接続は閉じるため、
+/// 現在の形式は ISO である。ISO 形式の出力は日付順序に依存しない
+/// (src/backend/utils/adt/datetime.c の EncodeDateOnly)。
+/// 語の矛盾や未知の語など PostgreSQL が拒否する値は受け付けない。
+/// 引用符付きの名前と、サーバーの既定値に依存する `DEFAULT` も受け付けない。
+/// 将来の PostgreSQL で語や解釈が変わった場合は、ここを見直す。
+fn date_style_keeps_iso(value: &str) -> bool {
+    let Some(words) = split_unquoted_list(value) else {
+        return false;
+    };
+    let mut style = None;
+    let mut order = None;
+    for word in words {
+        match date_style_word(word) {
+            Some(DateStyleWord::Style(next)) => {
+                if style.is_some_and(|current| current != next) {
+                    return false;
+                }
+                style = Some(next);
+            }
+            Some(DateStyleWord::Order(next)) => {
+                if order.is_some_and(|current| current != next) {
+                    return false;
+                }
+                order = Some(next);
+            }
+            None => return false,
+        }
+    }
+    style.is_none_or(|style| style == DateOutputStyle::Iso)
+}
+
+/// check_datestyle の語を判定する。比較は大文字と小文字を区別しない。
+///
+/// `POSTGRES`、`EURO`、`NONEURO` は前方一致で判定する。
+fn date_style_word(word: &str) -> Option<DateStyleWord> {
+    let starts_with = |prefix: &str| {
+        word.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    let word = if word.eq_ignore_ascii_case("ISO") {
+        DateStyleWord::Style(DateOutputStyle::Iso)
+    } else if word.eq_ignore_ascii_case("SQL") {
+        DateStyleWord::Style(DateOutputStyle::Sql)
+    } else if starts_with("POSTGRES") {
+        DateStyleWord::Style(DateOutputStyle::Postgres)
+    } else if word.eq_ignore_ascii_case("GERMAN") {
+        DateStyleWord::Style(DateOutputStyle::German)
+    } else if word.eq_ignore_ascii_case("YMD") {
+        DateStyleWord::Order(DateFieldOrder::Ymd)
+    } else if word.eq_ignore_ascii_case("DMY") || starts_with("EURO") {
+        DateStyleWord::Order(DateFieldOrder::Dmy)
+    } else if word.eq_ignore_ascii_case("MDY")
+        || word.eq_ignore_ascii_case("US")
+        || starts_with("NONEURO")
+    {
+        DateStyleWord::Order(DateFieldOrder::Mdy)
+    } else {
+        return None;
+    };
+    Some(word)
+}
+
+/// カンマ区切りの名前の並びを分ける。引用符付きの名前を含む場合は `None` を返す。
+///
+/// PostgreSQL 18 の src/backend/utils/adt/varlena.c の SplitIdentifierString のうち、
+/// 引用符のない名前の規則に従う。区切りの前後の空白は scanner_isspace の 6 種類で、
+/// 空の値は名前のない並びになる。空の名前や、名前の後のカンマ以外の文字は不正とする。
+/// PostgreSQL は名前を小文字にし、63 バイトに切り詰めるが、語の判定は大文字と小文字を
+/// 区別せず、判定する語はいずれも 63 バイトより短いため、結果は変わらない。
+fn split_unquoted_list(value: &str) -> Option<Vec<&str>> {
+    let bytes = value.as_bytes();
+    let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    let skip_spaces = |mut index: usize| {
+        while bytes.get(index).copied().is_some_and(is_space) {
+            index += 1;
+        }
+        index
+    };
+    let mut words = Vec::new();
+    let mut index = skip_spaces(0);
+    if index == bytes.len() {
+        return Some(words);
+    }
+    loop {
+        if bytes[index] == b'"' {
+            return None;
+        }
+        let start = index;
+        while bytes
+            .get(index)
+            .is_some_and(|&byte| byte != b',' && !is_space(byte))
+        {
+            index += 1;
+        }
+        if start == index {
+            return None;
+        }
+        // 区切りは ASCII のため、切り出す位置は文字の境界になる。
+        words.push(&value[start..index]);
+        index = skip_spaces(index);
+        match bytes.get(index) {
+            None => return Some(words),
+            Some(b',') => {
+                index = skip_spaces(index + 1);
+                if index == bytes.len() {
+                    // カンマの後には名前が続く必要がある。
+                    return None;
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+}
+
+/// PostgreSQL 接続 (sans I/O)。
+///
+/// 実際の TCP/TLS 入出力は呼び出し側が担当し、
+/// 本構造体はプロトコル状態と送受信キューの管理のみを行う。
+pub struct Connection {
+    options: ConnectOptions,
+    packet_stream: PacketStream,
+    auth_phase: AuthPhase,
+    scram: Option<ScramClient>,
+    server_parameters: HashMap<String, String>,
+    backend_process_id: u32,
+    backend_secret_key: u32,
+    transaction_status: u8,
+    ready_sequence: u64,
+    bind_complete_seen: bool,
+    parse_complete_seen: bool,
+    cancellation_error_seen: bool,
+    secure: bool,
+    needs_tls_upgrade: bool,
+    tls_requested: bool,
+    result: Option<QueryResult>,
+    affected_rows: i64,
+    closed: bool,
+    /// 受信した非同期通知のキュー。
+    notifications: VecDeque<Notification>,
+    /// 受信した NOTICE のキュー。
+    notices: VecDeque<NoticeResponse>,
+    /// ユーザーが登録した型 OID ごとのデコーダ。
+    custom_decoders: HashMap<u32, Converter>,
+    /// COPY プロトコルの進行状態。
+    copy_phase: CopyPhase,
+    /// COPY の開始要求を送信して応答を待っている状態かどうか。
+    copy_pending: bool,
+    /// 準備中のステートメントの名前と SQL。
+    pending_prepare: Option<(String, String)>,
+    /// 接続の破棄後も、残っているハンドルと新しい接続を区別する識別子。
+    statement_owner: Arc<()>,
+    /// 次に生成するステートメント名の番号。
+    next_statement_id: u64,
+    /// 破棄中のステートメントの応答状態。
+    pending_deallocation: Option<DeallocateReadProgress>,
+    /// 送信済みで同期を待つバッチの文数。0 は未送信または空のバッチを示す。
+    batch_count: usize,
+    /// バッチクエリの結果読み込みの進行状態。
+    pending_batch: Option<BatchReadProgress>,
+    /// 送信済みで、行付きの結果を待つバッチの文数。
+    batch_row_count: usize,
+    /// 行付きバッチ結果の読み込みの進行状態。
+    pending_batch_rows: Option<BatchRowProgress>,
+}
+
+impl Connection {
+    /// 新規接続のための内部状態を構築する。
+    ///
+    /// 実際の TCP/TLS 接続および認証は呼び出し側が行う。
+    /// 設定の組み合わせや起動パラメーターが不正な場合は、接続する前に
+    /// `Error::InterfaceError` を返す。
+    pub fn connect(options: ConnectOptions) -> Result<Self> {
+        for value in [
+            Some(options.host.as_str()),
+            Some(options.user.as_str()),
+            options.database.as_deref(),
+            options.application_name.as_deref(),
+            options.options.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if value.as_bytes().contains(&0) {
+                return Err(Error::interface(
+                    "Connection settings must not contain NUL bytes",
+                ));
+            }
+        }
+        let unix = options.host.starts_with('/');
+        if unix && options.ssl_mode != SslMode::Disabled {
+            return Err(Error::interface(
+                "Unix domain sockets require sslmode=disable",
+            ));
+        }
+        if options.ssl_mode == SslMode::Disabled {
+            if !options.is_local_endpoint() && !options.allow_insecure_remote {
+                return Err(Error::interface(
+                    "Unencrypted remote TCP requires allow_insecure_remote=true",
+                ));
+            }
+            if options.ssl_ca.is_some() || options.ssl_cert.is_some() || options.ssl_key.is_some() {
+                return Err(Error::interface(
+                    "TLS certificate settings cannot be used with sslmode=disable",
+                ));
+            }
+        } else if options.allow_insecure_remote {
+            return Err(Error::interface(
+                "allow_insecure_remote requires sslmode=disable",
+            ));
+        }
+        options.validate_tcp_settings()?;
+        // libpq の sslVerifyProtocolRange と同じく、最小が最大を超える範囲は接続前に拒否する。
+        if options
+            .ssl_max_protocol_version
+            .is_some_and(|max| options.ssl_min_protocol_version > max)
+        {
+            return Err(Error::interface(
+                "ssl_min_protocol_version must not be greater than ssl_max_protocol_version",
+            ));
+        }
+        if options.oauth_token.is_some() && options.ssl_mode != SslMode::VerifyFull {
+            return Err(Error::interface("OAuth requires sslmode=verify-full"));
+        }
+        if options.port == 0 {
+            return Err(Error::interface("port must be greater than 0"));
+        }
+        if options.max_message_size == 0 {
+            return Err(Error::interface("max_message_size must be greater than 0"));
+        }
+        let one_year = Duration::from_secs(365 * 24 * 60 * 60);
+        if options.connect_timeout.is_zero() || options.connect_timeout >= one_year {
+            return Err(Error::interface(
+                "connect_timeout must be greater than 0 and less than one year",
+            ));
+        }
+        // 予約済みや重複した起動パラメーターは、サーバーへ接続する前に拒否する。
+        options.validate_runtime_params()?;
+
+        Ok(Self {
+            packet_stream: PacketStream::new(options.max_message_size),
+            options,
+            auth_phase: AuthPhase::NotStarted,
+            scram: None,
+            server_parameters: HashMap::new(),
+            backend_process_id: 0,
+            backend_secret_key: 0,
+            transaction_status: 0,
+            ready_sequence: 0,
+            bind_complete_seen: false,
+            parse_complete_seen: false,
+            cancellation_error_seen: false,
+            secure: false,
+            needs_tls_upgrade: false,
+            tls_requested: false,
+            result: None,
+            affected_rows: 0,
+            closed: false,
+            notifications: VecDeque::new(),
+            notices: VecDeque::new(),
+            custom_decoders: HashMap::new(),
+            copy_phase: CopyPhase::None,
+            copy_pending: false,
+            pending_prepare: None,
+            statement_owner: Arc::new(()),
+            next_statement_id: 0,
+            pending_deallocation: None,
+            batch_count: 0,
+            pending_batch: None,
+            batch_row_count: 0,
+            pending_batch_rows: None,
+        })
+    }
+
+    /// TLS アップグレードが必要かどうかを返す。
+    ///
+    /// サーバーが SSL 要求に 'S' で応答した場合に true になる。
+    /// 呼び出し側は TLS 接続を確立して `set_secure(true)` を呼び、
+    /// `request_authentication_send_startup` で認証を再開する。
+    pub fn needs_tls_upgrade(&self) -> bool {
+        self.needs_tls_upgrade
+    }
+
+    /// 入出力層が設定した `SslMode` の検証条件を満たす TLS 接続を確立したことを通知する。
+    ///
+    /// Sans I/O 層は実際のソケットを検証できない。`VerifyFull` を指定した場合は、
+    /// 信頼チェーンと接続先の名前の両方を検証した後にのみ `true` を渡す。
+    pub fn set_secure(&mut self, secure: bool) {
+        self.secure = secure;
+    }
+
+    /// TLS 接続が確立されているかどうか。
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
+    /// 接続オプションを取得する。
+    pub fn options(&self) -> &ConnectOptions {
+        &self.options
+    }
+
+    /// 接続が開いているかどうか。
+    pub fn is_open(&self) -> bool {
+        !self.closed
+    }
+
+    /// 接続をそのまま再利用できない状態かどうか。
+    ///
+    /// アンバッファード結果の読み取り中、COPY の処理中、バッチの実行中、
+    /// プリペアドステートメントの準備または破棄中に true を返す。
+    pub fn is_busy(&self) -> bool {
+        self.copy_phase != CopyPhase::None
+            || self.copy_pending
+            || self.batch_count != 0
+            || self.pending_prepare.is_some()
+            || self.pending_deallocation.is_some()
+            || self
+                .result
+                .as_ref()
+                .is_some_and(|result| result.unbuffered_active)
+    }
+
+    /// 接続を閉じる。
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
             return Ok(());
         }
-        // 先に追い出すので、キャッシュとサーバー上の自動準備文の両方を上限内に保つ。
-        if self.statement_cache.len() >= self.inner.options().statement_cache_capacity {
-            let oldest = self
-                .statement_cache
-                .iter()
-                .max_by_key(|(_, entry)| self.statement_clock.wrapping_sub(entry.last_used))
-                .map(|(key, _)| key.clone())
-                .ok_or_else(|| Error::internal("Statement cache is unexpectedly empty"))?;
-            self.evict_statement(&oldest).await?;
-        }
-        let statement = self.prepare_typed(&key.sql, &key.parameter_oids).await?;
-        if statement.parameter_oids().len() != argument_count {
-            let expected = statement.parameter_oids().len();
-            self.deallocate_name(statement.name()).await?;
-            return Err(Error::interface(format!(
-                "Parameter count mismatch: expected {expected}, got {argument_count}"
-            )));
-        }
-        self.statement_cache.insert(
-            key.clone(),
-            CachedStatement {
-                statement,
-                last_used: self.statement_clock,
-            },
-        );
+        self.closed = true;
+        let message = crate::protocol::terminate_message();
+        self.packet_stream.write_message(&message);
         Ok(())
     }
 
-    async fn evict_statement(&mut self, key: &StatementKey) -> Result<()> {
-        if let Some(entry) = self.statement_cache.remove(key)
-            && let Err(error) = self.deallocate_name(entry.statement.name()).await
+    /// 強制的に接続を閉じる。
+    ///
+    /// 読み込み途中の結果も破棄する。閉じた接続では応答を読み飛ばして回収できず、
+    /// 途中まで読んだ行の正しさも保証できないため。
+    pub fn force_close(&mut self) {
+        self.packet_stream.force_close();
+        self.batch_count = 0;
+        self.pending_batch = None;
+        self.result = None;
+        self.closed = true;
+    }
+
+    /// 送信キューから先頭のメッセージを取り出す。
+    pub fn pop_send_queue(&mut self) -> Option<Vec<u8>> {
+        self.packet_stream.send_queue.pop_front()
+    }
+
+    /// 受信した生バイト列を消費してメッセージを組み立て、recv_queue に追加する。
+    pub fn feed_bytes(&mut self, data: &[u8]) -> Result<usize> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        // SSL 応答の後で TLS の検証済み Startup を送るまでは、通常フレームを受け付けない。
+        // 同じ読み取りに混ざったデータは PacketStream が拒否する。ここでは別々の読み取りも拒否する。
+        if !data.is_empty()
+            && (self.needs_tls_upgrade
+                || (self.tls_requested && !self.packet_stream.is_tls_response_pending()))
         {
-            // 解放を確認できない文をサーバーに蓄積させない。
             self.force_close();
-            return Err(error);
+            return Err(Error::internal("Unexpected data before TLS startup"));
         }
+        match self.packet_stream.feed_bytes(data) {
+            Ok(added) => Ok(added),
+            Err(error) => {
+                self.force_close();
+                Err(error)
+            }
+        }
+    }
+
+    /// 受信済みメッセージキューから一つ取り出す。
+    ///
+    /// ReadyForQuery の形式が不正な場合はエラーを返し、同期済みとはみなさない。
+    /// 閉じた接続ではデータを供給できないため、`Error::NeedMoreData` ではなく
+    /// `Error::InterfaceError` を返す。
+    pub fn read_packet(&mut self) -> Result<PostgresPacket> {
+        let packet = self.read_open_packet()?;
+        self.record_packet(packet)
+    }
+
+    /// 開いている接続の受信キューから一つ取り出す。
+    fn read_open_packet(&mut self) -> Result<PostgresPacket> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        self.packet_stream.read_packet()
+    }
+
+    /// 受信したフレームの形式を確認し、同期と文の進行を記録する。
+    fn record_packet(&mut self, packet: PostgresPacket) -> Result<PostgresPacket> {
+        match packet.message_type {
+            backend::READY_FOR_QUERY => {
+                // PostgreSQL 18 公式文書 §54.7 の状態だけを受け付ける。
+                // 将来プロトコルに状態が追加された場合はここで対応する。
+                let ready = ReadyForQuery::parse(&packet)?;
+                match ready.transaction_status {
+                    transaction_status::IDLE
+                    | transaction_status::IN_TRANSACTION
+                    | transaction_status::FAILED => {}
+                    status => {
+                        return Err(Error::internal(format!(
+                            "Invalid ReadyForQuery transaction status: 0x{status:02x}"
+                        )));
+                    }
+                }
+                self.transaction_status = ready.transaction_status;
+                self.ready_sequence = self.ready_sequence.wrapping_add(1);
+            }
+            backend::BIND_COMPLETE => {
+                if !packet.data.is_empty() {
+                    return Err(Error::internal("Invalid BindComplete payload"));
+                }
+                self.bind_complete_seen = true;
+            }
+            backend::PARSE_COMPLETE => {
+                if !packet.data.is_empty() {
+                    return Err(Error::internal("Invalid ParseComplete payload"));
+                }
+                self.parse_complete_seen = true;
+            }
+            backend::CLOSE_COMPLETE
+            | backend::NO_DATA
+            | backend::EMPTY_QUERY_RESPONSE
+            | backend::COPY_DONE
+                if !packet.data.is_empty() =>
+            {
+                return Err(Error::internal(
+                    "Unexpected payload in an empty backend message",
+                ));
+            }
+            _ => {}
+        }
+        Ok(packet)
+    }
+
+    /// クエリ結果読み込み用に 1 メッセージを取得する。
+    ///
+    /// 非同期メッセージ (通知・NOTICE・パラメータステータス) は
+    /// キューに積んで `None` を返し、それ以外は `Some(packet)` を返す。
+    /// 受信キューにメッセージがない場合は `Error::NeedMoreData` を返す。
+    pub fn read_query_packet(&mut self) -> Result<Option<PostgresPacket>> {
+        let packet = self.read_packet()?;
+        self.handle_query_packet(packet)
+    }
+
+    fn handle_query_packet(&mut self, packet: PostgresPacket) -> Result<Option<PostgresPacket>> {
+        match packet.message_type {
+            backend::NOTIFICATION_RESPONSE
+            | backend::NOTICE_RESPONSE
+            | backend::PARAMETER_STATUS => {
+                self.handle_async_message(packet)?;
+                Ok(None)
+            }
+            _ => Ok(Some(packet)),
+        }
+    }
+
+    /// 受信キューが空かどうかを返す。
+    pub fn is_recv_queue_empty(&self) -> bool {
+        self.packet_stream.recv_queue.is_empty()
+    }
+
+    /// サーバーパラメータを取得する。
+    pub fn server_parameters(&self) -> &HashMap<String, String> {
+        &self.server_parameters
+    }
+
+    /// バックエンドプロセス ID を取得する。
+    pub fn backend_process_id(&self) -> u32 {
+        self.backend_process_id
+    }
+
+    /// バックエンドのシークレットキーを取得する。
+    pub fn backend_secret_key(&self) -> u32 {
+        self.backend_secret_key
+    }
+
+    /// 現在のトランザクション状態を取得する。
+    pub fn transaction_status(&self) -> u8 {
+        self.transaction_status
+    }
+
+    /// 認証を含め、正常な ReadyForQuery を消費するたびに増える通し番号を返す。
+    ///
+    /// 初期値は `0`。受信キューに追加しただけでは増えない。
+    /// オーバーフロー時は `0` に戻るため、新しい境界は値の不一致で判定する。
+    pub fn ready_sequence(&self) -> u64 {
+        self.ready_sequence
+    }
+
+    /// 最後の `send_execute_prepared` 以降に BindComplete を消費したかを返す。
+    ///
+    /// 同期のために応答を読み飛ばしても保持され、次の準備済み実行の送信時に初期化される。
+    pub fn bind_complete_seen(&self) -> bool {
+        self.bind_complete_seen
+    }
+
+    /// 最後の `send_prepare` 以降に ParseComplete を消費したかを返す。
+    ///
+    /// 同期のために応答を読み飛ばしても保持され、次のステートメント準備の送信時に初期化される。
+    pub fn parse_complete_seen(&self) -> bool {
+        self.parse_complete_seen
+    }
+
+    /// サーバーバージョンを取得する。
+    pub fn server_version(&self) -> Option<&str> {
+        self.server_parameters
+            .get("server_version")
+            .map(String::as_str)
+    }
+
+    /// 受信した非同期通知を一つ取り出す。
+    ///
+    /// 通知はクエリ実行中の任意のタイミングで受信されるため、
+    /// クエリの実行・結果読み込み後に確認する。
+    pub fn pop_notification(&mut self) -> Option<Notification> {
+        self.notifications.pop_front()
+    }
+
+    /// 受信した非同期通知をすべて取り出す。
+    pub fn drain_notifications(&mut self) -> Vec<Notification> {
+        self.notifications.drain(..).collect()
+    }
+
+    /// 受信した NOTICE を一つ取り出す。
+    pub fn pop_notice(&mut self) -> Option<NoticeResponse> {
+        self.notices.pop_front()
+    }
+
+    /// 型 OID に対応するデコーダを登録する。
+    ///
+    /// 登録したデコーダは組み込みのデコーダより優先される。
+    /// 複合型・enum・独自型の配列等をテキスト形式で変換する場合に使う。
+    pub fn register_converter(&mut self, type_oid: u32, converter: Converter) {
+        self.custom_decoders.insert(type_oid, converter);
+    }
+
+    /// クエリを実行する (単純クエリプロトコル)。
+    ///
+    /// 影響を受けた行数を返す。
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す。
+    pub fn query(&mut self, sql: &str, unbuffered: bool) -> Result<i64> {
+        self.send_query(sql)?;
+        self.read_query_result(unbuffered)
+    }
+
+    /// クエリメッセージを送信キューに追加する (単純クエリプロトコル)。
+    ///
+    /// 前回の結果の読み残しを回収してから送信する。
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す
+    /// (読み残しの回収中の場合)。
+    pub fn send_query(&mut self, sql: &str) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        crate::protocol::validate_query(sql)?;
+        tracing::debug!("Sending query");
+        let message = crate::protocol::query_message(sql);
+        self.packet_stream.write_message(&message);
         Ok(())
     }
 
-    async fn execute_cached(
+    /// パラメータ付きクエリを実行する (拡張クエリプロトコル)。
+    ///
+    /// パラメータはテキスト形式で送信される。
+    /// 無名ステートメントを使うため、毎回サーバー側でパースされる。
+    /// 影響を受けた行数を返す。
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す。
+    pub fn execute(
         &mut self,
-        key: &StatementKey,
-        args: &[Value],
+        sql: &str,
+        parameters: &[crate::converters::Value],
         unbuffered: bool,
     ) -> Result<i64> {
-        let entry = self
-            .statement_cache
-            .get_mut(key)
-            .ok_or_else(|| Error::internal("Cached statement not found"))?;
-        self.statement_clock = self.statement_clock.wrapping_add(1);
-        entry.last_used = self.statement_clock;
-        self.inner.send_execute_prepared(&entry.statement, args)?;
-        self.write_request(true).await?;
-        self.finish_query(unbuffered).await
+        self.send_execute(sql, parameters)?;
+        self.read_query_result(unbuffered)
     }
 
-    /// バッチクエリを実行する。
+    /// パラメータ付きクエリのメッセージ群を送信キューに追加する (拡張クエリプロトコル)。
     ///
-    /// 複数のステートメントを 1 往復で送信する。
-    /// 戻り値の長さはバッチ内のステートメント数と同じで、
+    /// 前回の結果の読み残しを回収してから送信する。
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す
+    /// (読み残しの回収中の場合)。
+    pub fn send_execute(
+        &mut self,
+        sql: &str,
+        parameters: &[crate::converters::Value],
+    ) -> Result<()> {
+        self.send_execute_typed(sql, &[], parameters)
+    }
+
+    /// パラメーターの型 OID を明示してクエリのメッセージ群を送信キューに追加する。
+    ///
+    /// 型 OID が空の場合は PostgreSQL が SQL の文脈から型を推論する。
+    /// `parameter_oids` の要素数は `parameters` の要素数と一致する必要がある。
+    pub fn send_execute_typed(
+        &mut self,
+        sql: &str,
+        parameter_oids: &[u32],
+        parameters: &[crate::converters::Value],
+    ) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        crate::protocol::validate_parse("", sql, parameter_oids)?;
+        crate::protocol::validate_bind_parameter_count(parameters.len())?;
+        if !parameter_oids.is_empty() && parameter_oids.len() != parameters.len() {
+            return Err(Error::interface(format!(
+                "Parameter type count mismatch: expected {}, got {}",
+                parameters.len(),
+                parameter_oids.len()
+            )));
+        }
+        tracing::debug!(parameter_count = parameters.len(), "Sending statement");
+        let encoded: Vec<Option<Vec<u8>>> = parameters.iter().map(|v| v.to_bytes()).collect();
+        let refs: Vec<Option<&[u8]>> = encoded.iter().map(|p| p.as_deref()).collect();
+
+        crate::protocol::validate_bind("", "", &refs)?;
+
+        // 名前なしステートメント・名前なしポータルを使用し、
+        // パース・バインド・記述・実行・同期を一括で送信する。
+        let parse = crate::protocol::parse_message("", sql, parameter_oids);
+        let bind = crate::protocol::bind_message("", "", &refs);
+        let describe = crate::protocol::describe_message(crate::constants::describe::PORTAL, "");
+        let execute = crate::protocol::execute_message("", 0);
+        let sync = crate::protocol::sync_message();
+        for message in [parse, bind, describe, execute, sync] {
+            self.packet_stream.write_message(&message);
+        }
+        Ok(())
+    }
+
+    /// プリペアドステートメントを準備するためのメッセージ群を送信キューに追加する。
+    ///
+    /// パース・記述・同期を送信する。ステートメント名はクライアント側で生成し、
+    /// 準備完了は `read_prepare_result` で受け取る。
+    /// 前回の結果の読み残しを回収してから送信する。
+    pub fn send_prepare(&mut self, sql: &str) -> Result<()> {
+        self.send_prepare_typed(sql, &[])
+    }
+
+    /// パラメーターの型 OID を明示してプリペアドステートメントのメッセージ群を送信する。
+    ///
+    /// 型 OID が空の場合は PostgreSQL が SQL の文脈から型を推論する。
+    /// 型 OID を指定すると、サーバーはその型でパラメーターを解釈する。
+    pub fn send_prepare_typed(&mut self, sql: &str, parameter_oids: &[u32]) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        let next_statement_id = self
+            .next_statement_id
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("Prepared statement identifier exhausted"))?;
+        let name = format!("stmt_{next_statement_id}");
+        crate::protocol::validate_parse(&name, sql, parameter_oids)?;
+        self.next_statement_id = next_statement_id;
+        tracing::debug!(statement_name = %name, "Preparing statement");
+        let parse = crate::protocol::parse_message(&name, sql, parameter_oids);
+        let describe =
+            crate::protocol::describe_message(crate::constants::describe::STATEMENT, &name);
+        let sync = crate::protocol::sync_message();
+        for message in [parse, describe, sync] {
+            self.packet_stream.write_message(&message);
+        }
+        self.pending_prepare = Some((name, sql.to_string()));
+        self.parse_complete_seen = false;
+        Ok(())
+    }
+
+    /// 準備したステートメントの結果を読み込む。
+    ///
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す。
+    /// 呼び出し側はさらにデータを供給してから再度呼び出すことで読み込みを再開できる。
+    pub fn read_prepare_result(&mut self) -> Result<PreparedStatement> {
+        let mut result = self
+            .result
+            .take()
+            .filter(|r| !r.is_done())
+            .unwrap_or_default();
+        loop {
+            let packet = match self.read_query_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.keep_result(result);
+                    return Err(e);
+                }
+            };
+            match result.feed_packet(packet) {
+                Ok(FeedResult::NeedMore | FeedResult::UnbufferedReady) => continue,
+                Ok(FeedResult::Done) => {
+                    let (name, sql) = self.pending_prepare.take().ok_or_else(|| {
+                        Error::internal("read_prepare_result called without send_prepare")
+                    })?;
+                    let statement = PreparedStatement {
+                        name,
+                        sql,
+                        parameter_oids: result.parameter_oids,
+                        fields: result.fields,
+                        owner: Arc::clone(&self.statement_owner),
+                    };
+                    tracing::debug!(
+                        statement_name = %statement.name,
+                        parameter_count = statement.parameter_oids.len(),
+                        "Statement prepared"
+                    );
+                    return Ok(statement);
+                }
+                Err(e) => {
+                    // エラー応答で中断した場合は、次の操作時に
+                    // ReadyForQuery まで読み飛ばすために結果を保持する。
+                    // 準備中の状態は解除し、接続を再利用できるようにする。
+                    self.pending_prepare = None;
+                    self.keep_result(result);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// この接続自身が準備したステートメントかどうかを返す。
+    ///
+    /// サーバーに現在も存在するかどうかは検査しない。
+    pub fn owns_statement(&self, statement: &PreparedStatement) -> bool {
+        Arc::ptr_eq(&self.statement_owner, &statement.owner)
+    }
+
+    /// プリペアドステートメントを実行するためのメッセージ群を送信キューに追加する。
+    ///
+    /// 別の接続で準備したステートメントやパラメータ数が違う場合はエラーを返す。
+    /// 検査後、前回の結果の読み残しを回収してから送信する。
+    /// 結果の読み込みは `read_query_result` で行う。
+    pub fn send_execute_prepared(
+        &mut self,
+        statement: &PreparedStatement,
+        parameters: &[Value],
+    ) -> Result<()> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        if !self.owns_statement(statement) {
+            return Err(Error::interface(
+                "Prepared statement belongs to another connection",
+            ));
+        }
+        if parameters.len() != statement.parameter_oids.len() {
+            return Err(Error::interface(format!(
+                "Parameter count mismatch: expected {}, got {}",
+                statement.parameter_oids.len(),
+                parameters.len()
+            )));
+        }
+        self.finish_previous_result()?;
+        tracing::debug!(
+            statement_name = %statement.name,
+            parameter_count = parameters.len(),
+            "Executing prepared statement"
+        );
+        let encoded: Vec<Option<Vec<u8>>> = parameters.iter().map(|v| v.to_bytes()).collect();
+        let refs: Vec<Option<&[u8]>> = encoded.iter().map(|p| p.as_deref()).collect();
+
+        crate::protocol::validate_bind("", &statement.name, &refs)?;
+        let bind = crate::protocol::bind_message("", &statement.name, &refs);
+        let describe = crate::protocol::describe_message(crate::constants::describe::PORTAL, "");
+        let execute = crate::protocol::execute_message("", 0);
+        let sync = crate::protocol::sync_message();
+        for message in [bind, describe, execute, sync] {
+            self.packet_stream.write_message(&message);
+        }
+        self.bind_complete_seen = false;
+        Ok(())
+    }
+
+    /// 名前付きプリペアドステートメントの破棄を送信キューに追加する。
+    ///
+    /// 前回の結果の読み残しを回収してから Close と Sync を送信する。
+    /// ステートメント名は空文字列や NUL を含む文字列を指定できない。
+    /// 応答は `read_deallocate_result` で読み込む。
+    pub fn send_deallocate(&mut self, name: &str) -> Result<()> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        if name.is_empty() {
+            return Err(Error::interface("Invalid prepared statement name"));
+        }
+        crate::protocol::validate_close(name)?;
+        self.finish_previous_result()?;
+        if self.is_busy() {
+            return Err(Error::interface("Connection is busy"));
+        }
+
+        // PostgreSQL 18 公式文書 §54.2.3 の Close と Sync に従う。
+        // サーバーの応答仕様が将来変更された場合は読み込み側にも反映する。
+        let close = crate::protocol::close_message(crate::constants::describe::STATEMENT, name);
+        let sync = crate::protocol::sync_message();
+        self.packet_stream.write_message(&close);
+        self.packet_stream.write_message(&sync);
+        self.pending_deallocation = Some(DeallocateReadProgress::WaitingForClose);
+        Ok(())
+    }
+
+    /// `send_deallocate` の応答を読み込む。
+    ///
+    /// CloseComplete に続く ReadyForQuery まで読み込んで成功を返す。
+    /// サーバーのエラー応答も、ReadyForQuery を読み込んでから返す。
+    /// `Error::NeedMoreData` の場合は進行状態を保持し、データ供給後に再開できる。
+    pub fn read_deallocate_result(&mut self) -> Result<()> {
+        if self.pending_deallocation.is_none() {
+            return Err(Error::interface(
+                "No prepared statement deallocation is pending",
+            ));
+        }
+        loop {
+            let Some(packet) = self.read_query_packet()? else {
+                continue;
+            };
+            match (packet.message_type, &self.pending_deallocation) {
+                (backend::CLOSE_COMPLETE, Some(DeallocateReadProgress::WaitingForClose))
+                    if packet.data.is_empty() =>
+                {
+                    self.pending_deallocation =
+                        Some(DeallocateReadProgress::WaitingForReady(Ok(())));
+                }
+                (backend::ERROR_RESPONSE, _) => {
+                    let response = ErrorResponse::parse(&packet)?;
+                    let error = crate::error::from_error_response(&response);
+                    if !matches!(
+                        self.pending_deallocation,
+                        Some(DeallocateReadProgress::WaitingForReady(Err(_)))
+                    ) {
+                        // CloseComplete の後でも、Sync の処理中にエラーが起こりうる。
+                        self.pending_deallocation =
+                            Some(DeallocateReadProgress::WaitingForReady(Err(error)));
+                    }
+                }
+                (backend::READY_FOR_QUERY, _) => {
+                    return match self.pending_deallocation.take() {
+                        Some(DeallocateReadProgress::WaitingForReady(result)) => result,
+                        _ => Err(Error::internal(
+                            "Missing CloseComplete before ReadyForQuery",
+                        )),
+                    };
+                }
+                _ => {
+                    return Err(Error::internal(format!(
+                        "Unexpected message during statement deallocation: '{}' (0x{:02x})",
+                        packet.message_type as char, packet.message_type
+                    )));
+                }
+            }
+        }
+    }
+
+    /// バッチクエリのメッセージ群を送信キューに追加する (拡張クエリプロトコル)。
+    ///
+    /// 複数のステートメントを 1 往復で送信する。各ステートメントは
+    /// 無名ステートメントでパース・バインド・記述・実行し、
+    /// 最後に 1 回だけ同期する。
+    /// 結果の読み込みは `read_batch_results` で行う。
+    pub fn send_batch(
+        &mut self,
+        statements: &[(String, Vec<crate::converters::Value>)],
+    ) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        if statements.is_empty() {
+            // 読み込み件数が 0 の場合、対応する同期応答を発生させない。
+            return Ok(());
+        }
+        tracing::debug!(statement_count = statements.len(), "Sending batch");
+        // 後続の文が不正な場合も一件も送信しない。全件のフレームを組み立ててから移す。
+        let mut messages = Vec::new();
+        for (sql, parameters) in statements {
+            crate::protocol::validate_parse("", sql, &[])?;
+            crate::protocol::validate_bind_parameter_count(parameters.len())?;
+            let encoded: Vec<Option<Vec<u8>>> = parameters.iter().map(|v| v.to_bytes()).collect();
+            let refs: Vec<Option<&[u8]>> = encoded.iter().map(|p| p.as_deref()).collect();
+            crate::protocol::validate_bind("", "", &refs)?;
+            messages.extend([
+                crate::protocol::parse_message("", sql, &[]),
+                crate::protocol::bind_message("", "", &refs),
+                crate::protocol::describe_message(crate::constants::describe::PORTAL, ""),
+                crate::protocol::execute_message("", 0),
+            ]);
+        }
+        messages.push(crate::protocol::sync_message());
+        self.packet_stream.send_queue.extend(messages);
+        self.batch_count = statements.len();
+        self.batch_row_count = statements.len();
+        self.pending_batch_rows = None;
+        Ok(())
+    }
+
+    /// バッチクエリの結果をすべて読み込む。
+    ///
+    /// 戻り値の長さは送信したステートメント数と同じで、
     /// ステートメントごとの影響行数またはエラーを持つ。
     /// 途中のステートメントでエラーが起きた場合、後続のステートメントは
     /// サーバーで実行されず、未実行を表すエラーが入る。
-    pub async fn batch_execute(&mut self, batch: Batch) -> Result<Vec<Result<i64>>> {
-        let statements = batch.into_statements();
-        let count = statements.len();
-        if count == 0 {
-            return Ok(Vec::new());
+    ///
+    /// `count` は `send_batch` で送信した文数と一致する必要がある。
+    /// `Error::NeedMoreData` で中断した場合は進行状態を保持するため、
+    /// データを供給して同じ `count` で呼び出すと再開できる。
+    pub fn read_batch_results(&mut self, count: usize) -> Result<Vec<Result<i64>>> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
         }
-        tracing::debug!(statement_count = count, "Executing batch");
-        self.start_request(false, |inner| inner.send_batch(&statements))
-            .await?;
-        let result = self
-            .read_until(|inner| inner.read_batch_results(count))
-            .await;
-        self.finish_response(result, WirePhase::Idle).await
+        if count != self.batch_count {
+            return Err(Error::interface(
+                "Batch result count does not match the submitted batch",
+            ));
+        }
+        // 中断状態から再開する。
+        let result = match self.pending_batch.take() {
+            Some(BatchReadProgress::Reading(results)) => {
+                self.read_batch_results_inner(count, results)
+            }
+            Some(BatchReadProgress::AfterError { results, remaining }) => {
+                // エラー応答後の読み飛ばしを再開する。
+                match self.drain_to_ready() {
+                    Ok(()) => Ok(finish_batch_after_error(results, remaining)),
+                    Err(Error::NeedMoreData) => {
+                        self.pending_batch =
+                            Some(BatchReadProgress::AfterError { results, remaining });
+                        Err(Error::NeedMoreData)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            None => self.read_batch_results_inner(count, Vec::new()),
+        };
+        // 文のエラーは結果ベクトルに含める。外側のエラーで再試行できるのは入力不足だけ。
+        match &result {
+            Ok(_) => {
+                self.batch_count = 0;
+                // 行付きの読み込みに切り替えないよう、使わなかった状態も消す。
+                self.batch_row_count = 0;
+                self.pending_batch_rows = None;
+            }
+            Err(Error::NeedMoreData) => {}
+            Err(_) => {
+                self.force_close();
+                self.result = None;
+            }
+        }
+        result
     }
 
-    /// バッチクエリを実行し、ステートメントごとの結果セットを返す。
+    /// バッチクエリの結果を、ステートメントごとの結果セットとして読み込む。
     ///
-    /// 複数の `SELECT` や `RETURNING` の行をステートメントごとに取得できる。
-    /// 1 往復で送信するが、結果はすべて読み込んでから返す。
+    /// 戻り値の長さは送信したステートメント数と同じで、
+    /// ステートメントごとのフィールドと行、またはエラーを持つ。
     /// 途中のステートメントでエラーが起きた場合、後続のステートメントは
     /// サーバーで実行されず、未実行を表すエラーが入る。
-    pub async fn batch_execute_rows(&mut self, batch: Batch) -> Result<Vec<Result<QueryResult>>> {
-        let statements = batch.into_statements();
-        let count = statements.len();
+    ///
+    /// `Error::NeedMoreData` で中断した場合は進行状態を保持するため、
+    /// データを供給して再度呼び出すと再開できる。
+    pub fn read_batch_row_results(&mut self) -> Result<Vec<Result<QueryResult>>> {
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        let count = self.batch_row_count;
         if count == 0 {
             return Ok(Vec::new());
         }
-        tracing::debug!(statement_count = count, "Executing batch with rows");
-        self.start_request(false, |inner| inner.send_batch(&statements))
-            .await?;
-        let result = self
-            .read_until(|inner| inner.read_batch_row_results())
-            .await;
-        self.finish_response(result, WirePhase::Idle).await
-    }
-
-    /// CopyIn を実行する。
-    ///
-    /// `sql` は `COPY ... FROM STDIN` 形式の SQL で、`data` は COPY の
-    /// 行データ (テキストまたはバイナリ形式) 全体を渡す。
-    /// 影響を受けた行数を返す。
-    ///
-    /// 大きなデータを扱う場合は `copy_in_begin` / `send_copy_data` /
-    /// `send_copy_done` / `finish_copy_in` で分割送信する。
-    pub async fn copy_in(&mut self, sql: &str, data: &[u8]) -> Result<i64> {
-        self.copy_in_begin(sql).await?;
-        self.send_copy_data(data).await?;
-        self.send_copy_done().await?;
-        self.finish_copy_in().await
-    }
-
-    /// CopyIn を開始する。
-    ///
-    /// サーバーが CopyIn を受け付けるまで待つ。
-    /// その後 `send_copy_data` でデータを送り、
-    /// `send_copy_done` の後に `finish_copy_in` で結果を読み込む。
-    pub async fn copy_in_begin(&mut self, sql: &str) -> Result<()> {
-        self.start_request(false, |inner| inner.send_copy_in(sql))
-            .await?;
-        let response = self
-            .read_until(InnerConnection::read_copy_in_response)
-            .await;
-        self.finish_response(response, WirePhase::CopyIn).await?;
-        Ok(())
-    }
-
-    /// CopyIn 中のデータを送信する。
-    pub async fn send_copy_data(&mut self, data: &[u8]) -> Result<()> {
-        self.require_phase(WirePhase::CopyIn)?;
-        self.inner.send_copy_data(data)?;
-        self.write_pending().await?;
-        self.phase = WirePhase::CopyIn;
-        Ok(())
-    }
-
-    /// CopyIn の完了を送信する。
-    pub async fn send_copy_done(&mut self) -> Result<()> {
-        self.require_phase(WirePhase::CopyIn)?;
-        self.inner.send_copy_done()?;
-        self.write_pending().await?;
-        self.phase = WirePhase::CopyInFinished;
-        Ok(())
-    }
-
-    /// CopyIn の失敗を送信する。
-    ///
-    /// `finish_copy_in` でエラー応答と同期応答を回収するまで、接続は再利用できない。
-    pub async fn send_copy_fail(&mut self, message: &str) -> Result<()> {
-        self.require_phase(WirePhase::CopyIn)?;
-        self.inner.send_copy_fail(message)?;
-        self.write_pending().await?;
-        self.phase = WirePhase::CopyInFinished;
-        Ok(())
-    }
-
-    /// CopyIn の結果と同期応答を読み込む。
-    pub async fn finish_copy_in(&mut self) -> Result<i64> {
-        self.require_phase(WirePhase::CopyInFinished)?;
-        self.phase = WirePhase::Reading;
-        let result = self.read_until(InnerConnection::finish_copy_in).await;
-        self.finish_response(result, WirePhase::Idle).await
-    }
-
-    /// CopyOut を実行してすべてのデータを取得する。
-    ///
-    /// `sql` は `COPY ... TO STDOUT` 形式の SQL。
-    /// 大きなデータを扱う場合は `copy_out_begin` / `read_copy_out_data` で
-    /// 分割読み込みする。
-    pub async fn copy_out(&mut self, sql: &str) -> Result<Vec<u8>> {
-        self.copy_out_begin(sql).await?;
-        let mut all = Vec::new();
-        while let Some(data) = self.read_copy_out_data().await? {
-            all.extend_from_slice(&data);
+        let (mut results, pending_skip) = match self.pending_batch_rows.take() {
+            Some(BatchRowProgress::Reading(results)) => (results, None),
+            Some(BatchRowProgress::AfterError { results, remaining }) => (results, Some(remaining)),
+            None => (Vec::new(), None),
+        };
+        if let Some(remaining) = pending_skip {
+            match self.drain_to_ready() {
+                Ok(()) => {
+                    results.extend(finish_batch_rows_after_error(remaining));
+                    return Ok(results);
+                }
+                Err(Error::NeedMoreData) => {
+                    self.pending_batch_rows =
+                        Some(BatchRowProgress::AfterError { results, remaining });
+                    return Err(Error::NeedMoreData);
+                }
+                Err(error) => {
+                    self.force_close();
+                    self.result = None;
+                    return Err(error);
+                }
+            }
         }
-        self.finish_copy_out().await?;
-        Ok(all)
+        while results.len() < count {
+            let position = if results.len() + 1 == count {
+                BatchPosition::Last
+            } else {
+                BatchPosition::Intermediate
+            };
+            match self.read_query_result_inner(false, Some(position)) {
+                Ok(_) => {
+                    let result = self
+                        .result
+                        .take()
+                        .ok_or_else(|| Error::internal("Batch statement produced no result"))?;
+                    results.push(Ok(result));
+                }
+                Err(Error::NeedMoreData) => {
+                    self.pending_batch_rows = Some(BatchRowProgress::Reading(results));
+                    return Err(Error::NeedMoreData);
+                }
+                Err(error) if error.code().is_some_and(|code| !code.is_empty()) => {
+                    results.push(Err(error));
+                    let remaining = count - results.len();
+                    match self.drain_to_ready() {
+                        Ok(()) => {
+                            results.extend(finish_batch_rows_after_error(remaining));
+                            return Ok(results);
+                        }
+                        Err(Error::NeedMoreData) => {
+                            self.pending_batch_rows =
+                                Some(BatchRowProgress::AfterError { results, remaining });
+                            return Err(Error::NeedMoreData);
+                        }
+                        Err(error) => {
+                            self.force_close();
+                            self.result = None;
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.force_close();
+                    self.result = None;
+                    return Err(error);
+                }
+            }
+        }
+        self.batch_count = 0;
+        self.batch_row_count = 0;
+        Ok(results)
     }
 
-    /// CopyOut を開始する。
+    /// バッチクエリの結果読み込みの本体。
+    fn read_batch_results_inner(
+        &mut self,
+        count: usize,
+        mut results: Vec<Result<i64>>,
+    ) -> Result<Vec<Result<i64>>> {
+        while results.len() < count {
+            // 最後のステートメントは ReadyForQuery まで読み、
+            // 途中のステートメントはコマンド完了で完了とする。
+            let position = if results.len() + 1 == count {
+                BatchPosition::Last
+            } else {
+                BatchPosition::Intermediate
+            };
+            match self.read_query_result_inner(false, Some(position)) {
+                Ok(affected) => results.push(Ok(affected)),
+                Err(Error::NeedMoreData) => {
+                    self.pending_batch = Some(BatchReadProgress::Reading(results));
+                    return Err(Error::NeedMoreData);
+                }
+                Err(e) if e.code().is_some_and(|code| !code.is_empty()) => {
+                    results.push(Err(e));
+                    let remaining = count - results.len();
+                    // エラー後は後続のステートメントはサーバーで実行されない。
+                    // ReadyForQuery まで読み飛ばす。
+                    match self.drain_to_ready() {
+                        Ok(()) => return Ok(finish_batch_after_error(results, remaining)),
+                        Err(Error::NeedMoreData) => {
+                            self.pending_batch =
+                                Some(BatchReadProgress::AfterError { results, remaining });
+                            return Err(Error::NeedMoreData);
+                        }
+                        Err(e2) => return Err(e2),
+                    }
+                }
+                // フォーマット不正などは文のエラーではない。
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(results)
+    }
+
+    /// 結果セットを読み込む。
     ///
-    /// サーバーが CopyOut を受け付けるまで待つ。
-    /// その後 `read_copy_out_data` でデータを読み、
-    /// `None` が返ったら `finish_copy_out` で結果を読み込む。
-    pub async fn copy_out_begin(&mut self, sql: &str) -> Result<()> {
-        self.start_request(false, |inner| inner.send_copy_out(sql))
-            .await?;
-        let response = self
-            .read_until(InnerConnection::read_copy_out_response)
-            .await;
-        self.finish_response(response, WirePhase::CopyOut).await?;
+    /// 受信キューに十分なメッセージがない場合は `Error::NeedMoreData` を返す。
+    /// 呼び出し側はさらにデータを供給してから再度呼び出すことで読み込みを再開できる。
+    pub fn read_query_result(&mut self, unbuffered: bool) -> Result<i64> {
+        self.read_query_result_inner(unbuffered, None)
+    }
+
+    /// 結果セットを読み込む。バッチの途中ではコマンド完了で中断し、
+    /// 最後ではコマンド完了と Sync に対応する ReadyForQuery を確認する。
+    fn read_query_result_inner(
+        &mut self,
+        unbuffered: bool,
+        batch_position: Option<BatchPosition>,
+    ) -> Result<i64> {
+        let mut result = self
+            .result
+            .take()
+            .filter(|r| !r.is_done())
+            .unwrap_or_default();
+        if result.is_initial() {
+            result.unbuffered_active = unbuffered;
+            result.stop_at_command_complete =
+                matches!(batch_position, Some(BatchPosition::Intermediate));
+            result.custom_decoders = self.custom_decoders.clone();
+        }
+        loop {
+            let input = match batch_position {
+                Some(position) => self.read_batch_packet(position, result.command_completed()),
+                None => self.read_query_packet(),
+            };
+            let packet = match input {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.keep_result(result);
+                    return Err(e);
+                }
+            };
+            match result.feed_packet(packet) {
+                Ok(FeedResult::NeedMore) => continue,
+                Ok(FeedResult::Done) => {
+                    // 複数結果セットの場合は最初の結果セットを現在に戻す。
+                    result.rewind_to_first_rowset();
+                    let affected_rows = result.affected_rows;
+                    self.result = Some(result);
+                    return Ok(affected_rows);
+                }
+                Ok(FeedResult::UnbufferedReady) => {
+                    let affected_rows = result.affected_rows;
+                    self.result = Some(result);
+                    return Ok(affected_rows);
+                }
+                Err(e) => {
+                    // エラー応答で中断した場合は、次のクエリ実行時に
+                    // ReadyForQuery まで読み飛ばすために結果を保持する。
+                    self.keep_result(result);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// バッチの同期境界を確定してから、受信フレームを記録する。
+    fn read_batch_packet(
+        &mut self,
+        position: BatchPosition,
+        command_completed: bool,
+    ) -> Result<Option<PostgresPacket>> {
+        let packet = self.read_open_packet()?;
+        // PostgreSQL 18 §54.2.3: Execute は CommandComplete または EmptyQueryResponse で完了し、
+        // Sync が ReadyForQuery を返す。将来、完了応答が増える場合はこの検査を見直す。
+        // Sync のトランザクション完了が失敗した場合は、最終文の完了後でも ErrorResponse が来る。
+        let valid = match packet.message_type {
+            backend::READY_FOR_QUERY => {
+                matches!(position, BatchPosition::Last) && command_completed
+            }
+            backend::ERROR_RESPONSE
+            | backend::PARAMETER_STATUS
+            | backend::NOTICE_RESPONSE
+            | backend::NOTIFICATION_RESPONSE => true,
+            _ => !command_completed,
+        };
+        if !valid {
+            // 無効な同期を記録せず、呼び出し元で接続を閉じる。
+            return Err(Error::internal(
+                "Unexpected message at batch synchronization boundary",
+            ));
+        }
+        let packet = self.record_packet(packet)?;
+        self.handle_query_packet(packet)
+    }
+
+    /// アンバッファードクエリから、最初の行を返す結果セットの次の行を取得する。
+    ///
+    /// 行は接続に複製せず、読み込みのたびに所有権を呼び出し側に渡す。
+    /// その結果セットの末尾に達した場合、後続の結果セットは保存せず読み飛ばし、
+    /// ReadyForQuery の消費後に `None` を返す。読めるアンバッファード結果がなければ
+    /// 即座に `None` を返す。
+    /// `Error::NeedMoreData` の場合はデータを供給してから読み込みを再開できる。
+    pub fn read_next_row(&mut self) -> Result<Option<Vec<Value>>> {
+        let Some(mut result) = self.result.take() else {
+            return Ok(None);
+        };
+        let row = result.read_next_unbuffered(self);
+        self.keep_result(result);
+        row
+    }
+
+    /// 結果セットを設定する。
+    pub fn set_result(&mut self, result: QueryResult) {
+        self.transaction_status = result.transaction_status.unwrap_or(self.transaction_status);
+        self.result = Some(result);
+    }
+
+    /// 前回の結果セットの読み残しを読み飛ばす。
+    ///
+    /// 新しいクエリを実行する前に呼び出す。
+    /// エラー応答で中断した結果やアンバッファード結果を回収する。
+    ///
+    /// `Error::NeedMoreData` で中断した場合は結果を保持したままエラーを返す。
+    /// 呼び出し側はデータを供給してから再度呼び出すことで再開できる。
+    pub fn finish_previous_result(&mut self) -> Result<()> {
+        if self.batch_count != 0 {
+            return Err(Error::interface(
+                "A batch is still awaiting synchronization",
+            ));
+        }
+        if self.pending_deallocation.is_some() {
+            return Err(Error::interface(
+                "Prepared statement deallocation is pending",
+            ));
+        }
+        if let Some(mut result) = self.result.take() {
+            let finish = (|| {
+                if result.unbuffered_active {
+                    return result.finish_unbuffered(self);
+                }
+                while !result.is_done() {
+                    let packet = match self.read_query_packet()? {
+                        Some(packet) => packet,
+                        None => continue,
+                    };
+                    match result.feed_packet(packet)? {
+                        FeedResult::NeedMore => continue,
+                        FeedResult::Done | FeedResult::UnbufferedReady => break,
+                    }
+                }
+                Ok(())
+            })();
+            if finish.is_err() {
+                // 受信キューにデータが足りない等で中断した場合は、
+                // 結果を保持して再開できるようにする。
+                self.keep_result(result);
+                return finish;
+            }
+        }
         Ok(())
+    }
+
+    /// 応答の内容を捨てて次の ReadyForQuery まで同期する。
+    ///
+    /// サーバーエラーやキャンセルからの回復に使う。応答が保留中の場合にだけ呼ぶ。
+    /// 通知・NOTICE・パラメータ状態は通常どおり処理するが、行やサーバーエラーは破棄する。
+    /// `Error::NeedMoreData` の場合はデータを供給して再度呼び出す。
+    /// 入力を要求する COPY など、受信だけで回復できない応答ではエラーを返す。
+    pub fn drain_to_ready(&mut self) -> Result<()> {
+        self.drain_until_ready(false).map(|_| ())
+    }
+
+    /// キャンセルした操作の応答を読み飛ばし、同期までに SQLSTATE 57014 を受け取ったかを返す。
+    ///
+    /// `Error::NeedMoreData` で中断しても検出状態を保持する。
+    /// この SQLSTATE はクエリのキャンセルを示すが、キャンセル要求以外の原因でも返りうる。
+    /// 残りの契約は `drain_to_ready` と同じ。
+    pub fn drain_canceled_request(&mut self) -> Result<bool> {
+        self.drain_until_ready(true)
+    }
+
+    fn drain_until_ready(&mut self, observe_cancellation: bool) -> Result<bool> {
+        loop {
+            let Some(packet) = self.read_query_packet()? else {
+                continue;
+            };
+            match packet.message_type {
+                backend::READY_FOR_QUERY => break,
+                backend::ERROR_RESPONSE
+                    if observe_cancellation && !self.cancellation_error_seen =>
+                {
+                    self.cancellation_error_seen = ErrorResponse::parse(&packet)?.code == "57014";
+                }
+                backend::ERROR_RESPONSE
+                | backend::DATA_ROW
+                | backend::ROW_DESCRIPTION
+                | backend::COMMAND_COMPLETE
+                | backend::EMPTY_QUERY_RESPONSE
+                | backend::COPY_OUT_RESPONSE
+                | backend::COPY_DATA
+                | backend::COPY_DONE
+                | backend::PARSE_COMPLETE
+                | backend::BIND_COMPLETE
+                | backend::PARAMETER_DESCRIPTION
+                | backend::NO_DATA
+                | backend::CLOSE_COMPLETE => {}
+                _ => {
+                    return Err(Error::internal(format!(
+                        "Cannot drain backend message 0x{:02x} safely",
+                        packet.message_type
+                    )));
+                }
+            }
+        }
+        self.result = None;
+        self.pending_prepare = None;
+        self.batch_count = 0;
+        self.pending_batch = None;
+        self.batch_row_count = 0;
+        self.pending_batch_rows = None;
+        self.copy_phase = CopyPhase::None;
+        self.copy_pending = false;
+        self.pending_deallocation = None;
+        Ok(std::mem::take(&mut self.cancellation_error_seen))
+    }
+
+    /// クエリ処理中の非同期メッセージ (通知・NOTICE・パラメータステータス) を処理する。
+    fn handle_async_message(&mut self, packet: PostgresPacket) -> Result<()> {
+        match packet.message_type {
+            backend::NOTIFICATION_RESPONSE => {
+                let notification = NotificationResponse::parse(&packet)?;
+                tracing::debug!(
+                    channel = %notification.channel,
+                    payload = %notification.payload,
+                    "Notification received"
+                );
+                self.notifications.push_back(Notification {
+                    process_id: notification.process_id,
+                    channel: notification.channel,
+                    payload: notification.payload,
+                });
+            }
+            backend::NOTICE_RESPONSE => {
+                let notice = NoticeResponse::parse(&packet)?;
+                tracing::debug!(
+                    severity = %notice.severity,
+                    code = %notice.code,
+                    message = %notice.message,
+                    "Notice received"
+                );
+                self.notices.push_back(notice);
+            }
+            backend::PARAMETER_STATUS => {
+                let status = ParameterStatus::parse(&packet)?;
+                if let Err(error) = check_session_parameter(&status) {
+                    // 変更の通知は応答サイクルの最後に届くため、同じサイクルの行も
+                    // すでに誤った前提で届いている。この接続は再利用しない。
+                    self.force_close();
+                    return Err(error);
+                }
+                self.server_parameters.insert(status.name, status.value);
+            }
+            _ => {
+                return Err(Error::internal(format!(
+                    "Unexpected message type in handle_async_message: {}",
+                    packet.message_type as char
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// サーバーへの疎通を確認する。
+    ///
+    /// 空のクエリを送信してサーバーの応答を確認する。
+    pub fn ping(&mut self) -> Result<i64> {
+        self.query("", false)
+    }
+
+    /// CopyIn を開始するためのクエリを送信キューに追加する。
+    ///
+    /// `COPY ... FROM STDIN` 形式の SQL を送信する。
+    /// サーバーの応答は `read_copy_in_response` で受け取る。
+    pub fn send_copy_in(&mut self, sql: &str) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        crate::protocol::validate_query(sql)?;
+        tracing::debug!("Sending CopyIn query");
+        let message = crate::protocol::query_message(sql);
+        self.packet_stream.write_message(&message);
+        self.copy_pending = true;
+        Ok(())
+    }
+
+    /// CopyIn の開始応答を読み込む。
+    ///
+    /// サーバーが CopyIn を受け付けた場合は `CopyResponse` を返し、
+    /// それ以外の応答 (エラー等) の場合はエラーを返す。
+    pub fn read_copy_in_response(&mut self) -> Result<CopyResponse> {
+        loop {
+            let packet = self.read_packet()?;
+            match packet.message_type {
+                backend::COPY_IN_RESPONSE => {
+                    let response = CopyResponse::parse_in(&packet)?;
+                    self.copy_phase = CopyPhase::In;
+                    self.copy_pending = false;
+                    tracing::debug!(overall_format = response.overall_format, "CopyIn started");
+                    return Ok(response);
+                }
+                backend::ERROR_RESPONSE => {
+                    let response = ErrorResponse::parse(&packet)?;
+                    return Err(crate::error::from_error_response(&response));
+                }
+                backend::NOTIFICATION_RESPONSE
+                | backend::NOTICE_RESPONSE
+                | backend::PARAMETER_STATUS => {
+                    self.handle_async_message(packet)?;
+                    continue;
+                }
+                // COPY 文ではないクエリの場合はコマンド完了後に
+                // ReadyForQuery が送られる。
+                backend::COMMAND_COMPLETE => continue,
+                backend::READY_FOR_QUERY => {
+                    self.copy_pending = false;
+                    return Err(Error::interface("CopyIn was not started by the server"));
+                }
+                _ => {
+                    return Err(Error::internal(format!(
+                        "Unexpected message during CopyIn response: '{}' (0x{:02x})",
+                        packet.message_type as char, packet.message_type
+                    )));
+                }
+            }
+        }
+    }
+
+    /// CopyIn 中のデータを送信キューに追加する。
+    ///
+    /// データは COPY の行データで、改行区切りのテキストまたは
+    /// バイナリ形式の行を含む。
+    pub fn send_copy_data(&mut self, data: &[u8]) -> Result<()> {
+        if self.copy_phase != CopyPhase::In {
+            return Err(Error::interface("CopyData can only be sent during CopyIn"));
+        }
+        crate::protocol::validate_copy_data(data.len())?;
+        let message = crate::protocol::copy_data_message(data);
+        self.packet_stream.write_message(&message);
+        Ok(())
+    }
+
+    /// CopyIn の完了を送信キューに追加する。
+    ///
+    /// データの送信が完了したら呼び出す。その後、
+    /// `finish_copy_in` で結果を読み込む。
+    pub fn send_copy_done(&mut self) -> Result<()> {
+        if self.copy_phase != CopyPhase::In {
+            return Err(Error::interface("CopyDone can only be sent during CopyIn"));
+        }
+        let message = crate::protocol::copy_done_message();
+        self.packet_stream.write_message(&message);
+        Ok(())
+    }
+
+    /// CopyIn の失敗を送信キューに追加する。
+    ///
+    /// エラーで COPY を中断する場合に呼び出す。サーバーは
+    /// エラー応答を返し、接続は正常な状態に戻る。
+    pub fn send_copy_fail(&mut self, message: &str) -> Result<()> {
+        if self.copy_phase != CopyPhase::In {
+            return Err(Error::interface("CopyFail can only be sent during CopyIn"));
+        }
+        crate::protocol::validate_copy_fail(message)?;
+        let message = crate::protocol::copy_fail_message(message);
+        self.packet_stream.write_message(&message);
+        Ok(())
+    }
+
+    /// CopyIn の結果を読み込む。
+    ///
+    /// `send_copy_done` の後に呼び出す。影響を受けた行数を返す。
+    /// データのエラーで COPY が中断された場合はエラーを返す。
+    pub fn finish_copy_in(&mut self) -> Result<i64> {
+        self.copy_phase = CopyPhase::None;
+        self.copy_pending = false;
+        self.read_query_result(false)
+    }
+
+    /// CopyOut を開始するためのクエリを送信キューに追加する。
+    ///
+    /// `COPY ... TO STDOUT` 形式の SQL を送信する。
+    /// サーバーの応答は `read_copy_out_response` で受け取る。
+    pub fn send_copy_out(&mut self, sql: &str) -> Result<()> {
+        self.finish_previous_result()?;
+        if self.closed {
+            return Err(Error::interface("Connection is closed"));
+        }
+        crate::protocol::validate_query(sql)?;
+        tracing::debug!("Sending CopyOut query");
+        let message = crate::protocol::query_message(sql);
+        self.packet_stream.write_message(&message);
+        self.copy_pending = true;
+        Ok(())
+    }
+
+    /// CopyOut の開始応答を読み込む。
+    ///
+    /// サーバーが CopyOut を受け付けた場合は `CopyResponse` を返し、
+    /// それ以外の応答 (エラー等) の場合はエラーを返す。
+    pub fn read_copy_out_response(&mut self) -> Result<CopyResponse> {
+        loop {
+            let packet = self.read_packet()?;
+            match packet.message_type {
+                backend::COPY_OUT_RESPONSE => {
+                    let response = CopyResponse::parse_out(&packet)?;
+                    self.copy_phase = CopyPhase::Out;
+                    self.copy_pending = false;
+                    tracing::debug!(overall_format = response.overall_format, "CopyOut started");
+                    return Ok(response);
+                }
+                backend::ERROR_RESPONSE => {
+                    let response = ErrorResponse::parse(&packet)?;
+                    return Err(crate::error::from_error_response(&response));
+                }
+                backend::NOTIFICATION_RESPONSE
+                | backend::NOTICE_RESPONSE
+                | backend::PARAMETER_STATUS => {
+                    self.handle_async_message(packet)?;
+                    continue;
+                }
+                backend::COMMAND_COMPLETE => continue,
+                backend::READY_FOR_QUERY => {
+                    self.copy_pending = false;
+                    return Err(Error::interface("CopyOut was not started by the server"));
+                }
+                _ => {
+                    return Err(Error::internal(format!(
+                        "Unexpected message during CopyOut response: '{}' (0x{:02x})",
+                        packet.message_type as char, packet.message_type
+                    )));
+                }
+            }
+        }
     }
 
     /// CopyOut 中のデータを一つ読み込む。
     ///
     /// データが 1 つ届くたびに `Some(data)` を返し、
     /// CopyOut の終了時に `None` を返す。
-    pub async fn read_copy_out_data(&mut self) -> Result<Option<Vec<u8>>> {
-        self.require_phase(WirePhase::CopyOut)?;
-        self.phase = WirePhase::Reading;
-        let result = self.read_until(InnerConnection::read_copy_out_data).await;
-        let continuation = if matches!(result, Ok(None)) {
-            WirePhase::CopyOutFinished
-        } else {
-            WirePhase::CopyOut
-        };
-        self.finish_response(result, continuation).await
-    }
-
-    /// CopyOut の結果と同期応答を読み込む。
-    pub async fn finish_copy_out(&mut self) -> Result<i64> {
-        self.require_phase(WirePhase::CopyOutFinished)?;
-        self.phase = WirePhase::Reading;
-        let result = self.read_until(InnerConnection::finish_copy_out).await;
-        self.finish_response(result, WirePhase::Idle).await
-    }
-
-    /// `unbuffered = true` で開始したクエリの最初の結果セットから次の行を取得する。
-    ///
-    /// 最初の結果セットを読み切ったときは残りの結果セットをバッファせずに
-    /// 同期応答まで処理し、`None` を返す。サーバーエラーはその時点で返す。
-    /// 読み取りを途中でやめる場合は `finish_rows` で読み残しを破棄できる。
-    /// 行は [`Connection::query_all`] と同じく [`crate::row::Row`] で返し、
-    /// 列番号と列名から型付きで取り出せる。
-    pub async fn next_row(&mut self) -> Result<Option<crate::row::Row>> {
-        if self.is_open() && self.phase == WirePhase::Idle {
-            return Ok(None);
-        }
-        self.require_phase(WirePhase::Rows)?;
-        self.phase = WirePhase::Reading;
-        let result = self.read_until(InnerConnection::read_next_row).await;
-        let continuation = if matches!(result, Ok(None)) {
-            WirePhase::Idle
-        } else {
-            WirePhase::Rows
-        };
-        let Some(values) = self.finish_response(result, continuation).await? else {
-            return Ok(None);
-        };
-        Ok(Some(crate::row::Row::new(self.stream_fields()?, values)))
-    }
-
-    /// 逐次取得している結果セットの列情報を返す。
-    ///
-    /// 読んだ行の結果セットは接続が保持しているため、最初の行でその列情報を共有用に作る。
-    fn stream_fields(&mut self) -> Result<Arc<[crate::protocol::FieldDescription]>> {
-        if let Some(fields) = &self.stream_fields {
-            return Ok(Arc::clone(fields));
-        }
-        let fields: Arc<[crate::protocol::FieldDescription]> = self
-            .inner
-            .result()
-            .ok_or_else(|| {
-                Error::internal("Row description of the streamed result is not available")
-            })?
-            .fields
-            .clone()
-            .into();
-        self.stream_fields = Some(Arc::clone(&fields));
-        Ok(fields)
-    }
-
-    /// 未読のストリーム行と後続結果セットを破棄し、接続を同期する。
-    ///
-    /// ポータルを中断する操作ではない。サーバーが処理を終えるまで待機する。
-    /// 未読のクエリエラーは破棄し、プロトコルや通信のエラーは呼び出し元に返す。
-    pub async fn finish_rows(&mut self) -> Result<()> {
-        if self.is_open() && self.phase == WirePhase::Idle {
-            return Ok(());
-        }
-        self.require_phase(WirePhase::Rows)?;
-        let result = self.recover_ready().await;
-        if result.is_err() {
-            self.force_close();
-        }
-        result
-    }
-
-    /// サーバーへの疎通を確認する。
-    ///
-    /// 空のクエリを送信してサーバーの応答を確認する。
-    pub async fn ping(&mut self) -> Result<()> {
-        self.query("", false).await?;
-        Ok(())
-    }
-
-    /// トランザクションを開始する。
-    ///
-    /// 既にトランザクション内の場合はエラーを返す。
-    /// トランザクションを閉じるときは `Transaction::commit` または
-    /// `Transaction::rollback` を呼ぶ。
-    /// どちらも呼ばずに破棄した場合は、次の `begin()` 時に
-    /// ロールバックされてから開始される。
-    pub async fn begin(&mut self) -> Result<crate::transaction::Transaction<'_>> {
-        crate::transaction::Transaction::begin(self).await
-    }
-
-    /// トランザクションを開始する (オプション指定)。
-    pub async fn begin_with(
-        &mut self,
-        options: crate::transaction::TxOptions,
-    ) -> Result<crate::transaction::Transaction<'_>> {
-        crate::transaction::Transaction::begin_with(self, options).await
-    }
-
-    /// 次の非同期通知を待つ。
-    ///
-    /// 事前に `LISTEN` クエリを実行しておくこと。
-    /// クエリ実行中でないアイドル状態で呼び出すこと。
-    /// クエリ結果の読み残しがある状態では動作しない。
-    pub async fn next_notification(&mut self) -> Result<Notification> {
-        self.require_phase(WirePhase::Idle)?;
+    pub fn read_copy_out_data(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
-            if let Some(notification) = self.inner.pop_notification() {
-                return Ok(notification);
-            }
-            // 受信キューにメッセージがあれば処理し、なければ読み込む。
-            if self.inner.is_recv_queue_empty() {
-                self.pump_read().await?;
-            }
-            match self.inner.read_query_packet() {
-                Ok(Some(_)) => {
-                    self.force_close();
-                    return Err(Error::internal(
-                        "Unexpected message while waiting for notification",
-                    ));
+            let packet = self.read_packet()?;
+            match packet.message_type {
+                backend::COPY_DATA => {
+                    return Ok(Some(packet.data));
                 }
-                Ok(None) | Err(Error::NeedMoreData) => continue,
-                Err(error) => {
-                    self.force_close();
-                    return Err(error);
+                backend::COPY_DONE => {
+                    tracing::debug!("CopyOut finished");
+                    return Ok(None);
+                }
+                backend::ERROR_RESPONSE => {
+                    let response = ErrorResponse::parse(&packet)?;
+                    return Err(crate::error::from_error_response(&response));
+                }
+                backend::NOTIFICATION_RESPONSE
+                | backend::NOTICE_RESPONSE
+                | backend::PARAMETER_STATUS => {
+                    self.handle_async_message(packet)?;
+                    continue;
+                }
+                _ => {
+                    return Err(Error::internal(format!(
+                        "Unexpected message during CopyOut data: '{}' (0x{:02x})",
+                        packet.message_type as char, packet.message_type
+                    )));
                 }
             }
         }
     }
 
-    /// 受信済みの非同期通知をすべて取り出す。
-    pub fn drain_notifications(&mut self) -> Vec<Notification> {
-        self.inner.drain_notifications()
-    }
-
-    /// 受信した NOTICE を一つ取り出す。
+    /// CopyOut の結果を読み込む。
     ///
-    /// クエリ実行中にサーバーが送ってきた NOTICE (警告等) を取得する。
-    pub fn pop_notice(&mut self) -> Option<crate::protocol::NoticeResponse> {
-        self.inner.pop_notice()
+    /// `read_copy_out_data` が `None` を返した後に呼び出す。
+    /// 影響を受けた行数を返す。
+    pub fn finish_copy_out(&mut self) -> Result<i64> {
+        self.copy_phase = CopyPhase::None;
+        self.copy_pending = false;
+        self.read_query_result(false)
     }
 
-    /// クエリをタイムアウト付きで実行する (単純クエリプロトコル)。
-    ///
-    /// タイムアウトはエラーを返す。要求を送り終えた場合はキャンセルを試み、
-    /// 同期を確認できない場合は接続を閉じる。サーバー側の実行結果は保証しない。
-    pub async fn query_with_timeout(
-        &mut self,
-        sql: &str,
-        unbuffered: bool,
-        timeout_duration: Duration,
-    ) -> Result<i64> {
-        match timeout(timeout_duration, self.query(sql, unbuffered)).await {
-            Ok(result) => result,
-            Err(_) => Err(self.handle_query_timeout(timeout_duration).await),
-        }
-    }
-
-    /// パラメータ付きクエリをタイムアウト付きで実行する (拡張クエリプロトコル)。
-    ///
-    /// タイムアウトはエラーを返す。要求を送り終えた場合はキャンセルを試み、
-    /// 同期を確認できない場合は接続を閉じる。サーバー側の実行結果は保証しない。
-    pub async fn execute_with_timeout(
-        &mut self,
-        sql: &str,
-        args: &[Value],
-        unbuffered: bool,
-        timeout_duration: Duration,
-    ) -> Result<i64> {
-        match timeout(timeout_duration, self.execute(sql, args, unbuffered)).await {
-            Ok(result) => result,
-            Err(_) => Err(self.handle_query_timeout(timeout_duration).await),
-        }
-    }
-
-    async fn handle_query_timeout(&mut self, duration: Duration) -> Error {
-        if self.phase != WirePhase::Idle
-            && self.is_open()
-            && let Err(error) = self.cancel_request().await
-        {
-            tracing::debug!(%error, "Closing interrupted PostgreSQL connection");
-        }
-        Error::operational(format!("Query timed out after {duration:?}"))
-    }
-
-    /// 応答待ちで中断されたクエリ、または読み取り中の行ストリームをキャンセルする。
-    ///
-    /// クエリの Future が接続を借りたまま並行して呼ぶことはできない。
-    /// 書き込みの完了が不明、準備済み文の管理中、COPY 中の場合は接続を閉じる。
-    /// アイドル状態ではキャンセルを送信しない。
-    pub async fn cancel_request(&mut self) -> Result<()> {
-        if !self.is_open() || self.phase == WirePhase::Idle {
-            return Err(Error::interface(
-                "No interruptible query on this connection",
-            ));
-        }
-        if !self.request_can_cancel || !matches!(self.phase, WirePhase::Reading | WirePhase::Rows) {
-            self.force_close();
-            return Err(Error::interface(
-                "Interrupted connection cannot be recovered safely",
-            ));
-        }
-        self.phase = WirePhase::Recovering;
-        let recovery = async {
-            self.send_cancel_request().await?;
-            let canceled = self
-                .read_until(InnerConnection::drain_canceled_request)
-                .await?;
-            if !canceled || !self.saw_ready() {
-                return Err(Error::operational("Query cancellation was not confirmed"));
-            }
-            Ok(())
-        };
-        let result = match timeout(CANCEL_RECOVERY_TIMEOUT, recovery).await {
-            Ok(result) => result,
-            Err(_) => Err(Error::operational(
-                "Timed out recovering after cancel request",
-            )),
-        };
-        if result.is_ok() {
-            self.phase = WirePhase::Idle;
-        } else {
-            self.force_close();
-        }
-        result
-    }
-
-    /// 別接続で CancelRequest を送信し、サーバーがその接続を閉じるまで待つ。
-    async fn send_cancel_request(&mut self) -> Result<()> {
-        self.cancel_token()?.cancel().await
-    }
-
-    /// 実行中のクエリを別タスクからキャンセルするためのトークンを作る。
-    ///
-    /// トークンは元の接続の接続先、TLS の設定、バックエンドのキーを保持する。
-    /// トークンを作った時点の接続が閉じた後でも作れるが、対象のクエリは
-    /// 既に終わっている可能性がある。
-    pub fn cancel_token(&self) -> Result<CancelToken> {
-        fn io_error(error: io::Error) -> Error {
-            Error::operational(format!("Cancel request transport failed: {error}"))
-        }
-        let process_id = self.inner.backend_process_id();
-        if process_id == 0 {
-            return Err(Error::operational(
-                "No backend cancellation key was supplied",
-            ));
-        }
-        // PostgreSQL 18 §54.2.8 / §54.2.10。将来、プロトコル仕様が変わる可能性がある。
-        // 接続先は確立済みストリームのピアから取り、キャンセル時に DNS を引き直さない。
-        let target = match self.stream.as_ref() {
-            Some(ConnectionStream::Plain(plain)) => CancelTarget::Tcp {
-                addr: plain.peer_addr().map_err(io_error)?,
-                tls: false,
-            },
-            Some(ConnectionStream::Tls(original)) => CancelTarget::Tcp {
-                addr: original.get_ref().0.peer_addr().map_err(io_error)?,
-                tls: true,
-            },
-            Some(ConnectionStream::Unix(_)) => CancelTarget::Unix,
-            None => return Err(Error::interface("No stream to cancel")),
-        };
-        Ok(CancelToken {
-            options: self.inner.options().clone(),
-            target,
-            process_id,
-            secret_key: self.inner.backend_secret_key(),
-        })
-    }
-
-    /// カーソルを作成する。
-    pub fn cursor(&mut self) -> crate::cursor::Cursor<'_> {
-        crate::cursor::Cursor::new(self)
-    }
-
-    /// 接続を閉じる。未同期の場合は追加のプロトコルメッセージを送らず破棄する。
-    pub async fn close(&mut self) -> Result<()> {
-        if !self.is_open() || self.is_busy() {
-            self.force_close();
-            return Ok(());
-        }
-        self.inner.close()?;
-        let result = self.pump_write().await;
-        if let Some(mut stream) = self.stream.take() {
-            let _ = stream.shutdown().await;
-        }
-        self.statement_cache.clear();
-        result
-    }
-
-    /// 強制的に接続を閉じる。
-    ///
-    /// Terminate の送信やストリームの graceful shutdown を行わず、
-    /// 即座に接続を破棄する。
-    pub fn force_close(&mut self) {
-        self.inner.force_close();
-        self.stream.take();
-        self.statement_cache.clear();
-    }
-
-    /// 自動準備した文のキャッシュを空にする。
-    ///
-    /// サーバー側のプリペアドステートメントを破棄した後 (`DISCARD ALL` 等) に呼ぶ。
-    pub(crate) fn clear_statement_cache(&mut self) {
-        self.statement_cache.clear();
-    }
-
-    /// 接続が開いているかどうか。
-    pub fn is_open(&self) -> bool {
-        self.inner.is_open() && self.stream.is_some()
-    }
-
-    /// 要求の送信開始から同期応答の受信まで、または回復中であるかどうか。
-    pub fn is_busy(&self) -> bool {
-        self.phase != WirePhase::Idle
-    }
-
-    /// サーバーバージョンを取得する。
-    pub fn server_version(&self) -> Option<&str> {
-        self.inner.server_version()
-    }
-
-    /// バックエンドプロセス ID を取得する。
-    pub fn backend_process_id(&self) -> u32 {
-        self.inner.backend_process_id()
-    }
-
-    /// 現在のトランザクション状態を取得する。
-    pub fn transaction_status(&self) -> u8 {
-        self.inner.transaction_status()
+    /// 影響を受けた行数を取得する。
+    pub fn affected_rows(&self) -> i64 {
+        self.affected_rows
     }
 
     /// 現在の結果セットを取得する。
     pub fn result(&self) -> Option<&QueryResult> {
-        self.inner.result()
+        self.result.as_ref()
     }
 
     /// 現在の結果セットを可変で取得する。
     ///
-    /// 逐次取得する場合は `next_row` を使う。このメソッドでは通信しない。
+    /// アンバッファードクエリで行を 1 行ずつ読み込むために使う。
     pub fn result_mut(&mut self) -> Option<&mut QueryResult> {
-        self.inner.result_mut()
+        self.result.as_mut()
     }
 
-    /// 型 OID に対応するデコーダを登録する。
+    /// 現在の結果セットを取り出す。
     ///
-    /// 登録したデコーダは組み込みのデコーダより優先される。
-    pub fn register_converter(&mut self, type_oid: u32, converter: crate::converters::Converter) {
-        self.inner.register_converter(type_oid, converter);
+    /// 呼び出し後は `result()` が `None` を返す。
+    /// 行を複製せずに呼び出し側へ渡したい場合に使う。
+    pub fn take_result(&mut self) -> Option<QueryResult> {
+        self.result.take()
     }
 
-    /// トランザクションの破棄を記録する。
+    /// 中断した結果を、読み込みの再開や読み飛ばしのために保持する。
     ///
-    /// `Transaction` が commit / rollback されずに破棄されたときに呼ばれる。
-    pub(crate) fn mark_transaction_dirty(&mut self) {
-        self.transaction_dirty = true;
-    }
-
-    /// 破棄されたトランザクションをロールバックする。
-    ///
-    /// 次のトランザクション開始前に呼ぶ。
-    pub(crate) async fn rollback_dirty_transaction(&mut self) -> Result<()> {
-        // 結果の読み残しがあるときは、同期前のトランザクション状態で判断しない。
-        self.ensure_idle().await?;
-        if !self.transaction_dirty {
-            return Ok(());
-        }
-        if self.transaction_status() != crate::constants::transaction_status::IDLE {
-            self.query("ROLLBACK", false).await?;
-            if self.transaction_status() != crate::constants::transaction_status::IDLE {
-                self.force_close();
-                return Err(Error::internal("Connection is not idle after rollback"));
-            }
-        }
-        self.transaction_dirty = false;
-        Ok(())
-    }
-}
-
-/// 接続先のストリームを確立する。
-async fn connect_stream(options: &ConnectOptions) -> Result<ConnectionStream> {
-    if options.host.starts_with('/') {
-        // Unix ドメインソケット。libpq と同じく
-        // ソケットファイルは `<host>/.s.PGSQL.<port>` にある。
-        let host = options.host.trim_end_matches('/');
-        let path = format!("{}/.s.PGSQL.{}", host, options.port);
-        let stream = timeout(options.connect_timeout, UnixStream::connect(&path))
-            .await
-            .map_err(|e| {
-                Error::operational(format!(
-                    "Connection timeout to Unix domain socket {} ({})",
-                    path, e
-                ))
-            })?
-            .map_err(|e| {
-                Error::operational(format!(
-                    "Can't connect to PostgreSQL server on Unix domain socket {} ({})",
-                    path, e
-                ))
-            })?;
-        return Ok(ConnectionStream::Unix(stream));
-    }
-    let addr = match std::net::IpAddr::from_str(&options.host) {
-        Ok(ip) if ip.is_ipv6() => format!("[{}]:{}", options.host, options.port),
-        _ => format!("{}:{}", options.host, options.port),
-    };
-    let connect = async {
-        if options.ssl_mode == SslMode::Disabled && options.host.eq_ignore_ascii_case("localhost") {
-            // ローカル開発用の名前だけは DNS や hosts ファイルを参照せず、ループバックに固定する。
-            let loopback = [
-                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, options.port)),
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, options.port)),
-            ];
-            TcpStream::connect(loopback.as_slice()).await
-        } else {
-            TcpStream::connect(&addr).await
-        }
-    };
-    let stream = timeout(options.connect_timeout, connect)
-        .await
-        .map_err(|e| {
-            Error::operational(format!(
-                "Connection timeout to PostgreSQL server on {:?} ({})",
-                addr, e
-            ))
-        })?
-        .map_err(|e| {
-            Error::operational(format!(
-                "Can't connect to PostgreSQL server on {:?} ({})",
-                addr, e
-            ))
-        })?;
-    configure_tcp(&stream, options)?;
-    Ok(ConnectionStream::Plain(stream))
-}
-
-/// TCP ソケットに接続設定の TCP オプションを適用する。
-///
-/// 通常の接続とキャンセル要求の接続の両方で使う。値の組み合わせと範囲は
-/// `Connection::connect` で検証済みのため、ここでは OS が対応しているかだけを見る。
-fn configure_tcp(stream: &TcpStream, options: &ConnectOptions) -> Result<()> {
-    stream
-        .set_nodelay(true)
-        .map_err(|e| Error::operational(format!("Failed to set TCP_NODELAY: {}", e)))?;
-    let socket = socket2::SockRef::from(stream);
-    // PostgreSQL 19 文書 §31.1.2 Parameter Key Words のとおり、キープアライブは既定で有効にし
-    // (src/interfaces/libpq/fe-connect.c の useKeepalives)、指定のない調整値は OS の既定値のままにする。
-    // libpq は対応していない OS では調整値を黙って無視するが、ここでは指定が効かないことをエラーにする。
-    // 将来 libpq の既定値や解釈が変わった場合はここを見直す。
-    if options.keepalives {
-        let tuned = options.keepalives_idle.is_some()
-            || options.keepalives_interval.is_some()
-            || options.keepalives_count.is_some();
-        if tuned {
-            socket
-                .set_tcp_keepalive(&tcp_keepalive(options)?)
-                .map_err(|e| Error::operational(format!("Failed to set TCP keepalive: {e}")))?;
-        } else {
-            socket
-                .set_keepalive(true)
-                .map_err(|e| Error::operational(format!("Failed to set SO_KEEPALIVE: {e}")))?;
+    /// 処理中に接続を閉じた場合は保持しない。[`Connection::force_close`] と同じ理由による。
+    fn keep_result(&mut self, result: QueryResult) {
+        if !self.closed {
+            self.result = Some(result);
         }
     }
-    if let Some(timeout) = options.tcp_user_timeout {
-        set_tcp_user_timeout(&socket, timeout)?;
-    }
-    Ok(())
-}
-
-/// キープアライブの調整値を組み立てる。
-fn tcp_keepalive(options: &ConnectOptions) -> Result<socket2::TcpKeepalive> {
-    let mut keepalive = socket2::TcpKeepalive::new();
-    // Windows は無通信時間と再送間隔を SIO_KEEPALIVE_VALS でまとめて設定するため、
-    // 片方だけを指定した場合はもう片方を libpq の pqSetKeepalivesWin32 と同じ既定値
-    // (2 時間と 1 秒) で補う。
-    #[cfg(windows)]
-    let (idle, interval) = (
-        Some(
-            options
-                .keepalives_idle
-                .unwrap_or(Duration::from_secs(2 * 60 * 60)),
-        ),
-        Some(
-            options
-                .keepalives_interval
-                .unwrap_or(Duration::from_secs(1)),
-        ),
-    );
-    #[cfg(not(windows))]
-    let (idle, interval) = (options.keepalives_idle, options.keepalives_interval);
-    if let Some(idle) = idle {
-        keepalive = with_keepalive_time(keepalive, idle)?;
-    }
-    if let Some(interval) = interval {
-        keepalive = with_keepalive_interval(keepalive, interval)?;
-    }
-    if let Some(count) = options.keepalives_count {
-        keepalive = with_keepalive_retries(keepalive, count)?;
-    }
-    Ok(keepalive)
-}
-
-/// 無通信時間を設定する (`TCP_KEEPIDLE` またはそれに相当するオプション)。
-#[cfg(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-))]
-fn with_keepalive_time(
-    keepalive: socket2::TcpKeepalive,
-    idle: Duration,
-) -> Result<socket2::TcpKeepalive> {
-    Ok(keepalive.with_time(idle))
-}
-
-/// 無通信時間を設定できない OS ではエラーにする。
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-)))]
-fn with_keepalive_time(
-    _keepalive: socket2::TcpKeepalive,
-    _idle: Duration,
-) -> Result<socket2::TcpKeepalive> {
-    Err(Error::not_supported(
-        "keepalives_idle is not supported on this platform",
-    ))
-}
-
-/// 再送間隔を設定する (`TCP_KEEPINTVL` またはそれに相当するオプション)。
-#[cfg(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-))]
-fn with_keepalive_interval(
-    keepalive: socket2::TcpKeepalive,
-    interval: Duration,
-) -> Result<socket2::TcpKeepalive> {
-    Ok(keepalive.with_interval(interval))
-}
-
-/// 再送間隔を設定できない OS ではエラーにする。
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-)))]
-fn with_keepalive_interval(
-    _keepalive: socket2::TcpKeepalive,
-    _interval: Duration,
-) -> Result<socket2::TcpKeepalive> {
-    Err(Error::not_supported(
-        "keepalives_interval is not supported on this platform",
-    ))
-}
-
-/// 切断と判断するまでの回数を設定する (`TCP_KEEPCNT`)。
-#[cfg(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-))]
-fn with_keepalive_retries(
-    keepalive: socket2::TcpKeepalive,
-    count: u32,
-) -> Result<socket2::TcpKeepalive> {
-    Ok(keepalive.with_retries(count))
-}
-
-/// 切断と判断するまでの回数を設定できない OS ではエラーにする。
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "netbsd",
-    windows
-)))]
-fn with_keepalive_retries(
-    _keepalive: socket2::TcpKeepalive,
-    _count: u32,
-) -> Result<socket2::TcpKeepalive> {
-    Err(Error::not_supported(
-        "keepalives_count is not supported on this platform",
-    ))
-}
-
-/// 確認応答を待つ時間の上限を設定する (`TCP_USER_TIMEOUT`)。
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn set_tcp_user_timeout(socket: &socket2::SockRef<'_>, timeout: Duration) -> Result<()> {
-    socket
-        .set_tcp_user_timeout(Some(timeout))
-        .map_err(|e| Error::operational(format!("Failed to set TCP_USER_TIMEOUT: {e}")))
-}
-
-/// `TCP_USER_TIMEOUT` がない OS ではエラーにする。
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn set_tcp_user_timeout(_socket: &socket2::SockRef<'_>, _timeout: Duration) -> Result<()> {
-    Err(Error::not_supported(
-        "tcp_user_timeout is not supported on this platform",
-    ))
-}
-
-/// PostgreSQL サーバーと TLS ハンドシェイクを行う。
-async fn establish_tls(plain: TcpStream, options: &ConnectOptions) -> Result<ConnectionStream> {
-    let config = tls::build_tls_config(options).await?;
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name = tls::server_name_from_host(&options.host)?;
-    let tls = connector
-        .connect(server_name, plain)
-        .await
-        .map_err(|error| Error::operational(format!("TLS handshake failed: {error}")))?;
-    Ok(ConnectionStream::Tls(Box::new(tls)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 実際の TCP 接続を作り、ソケットに設定されたオプションを読み戻す。
-    async fn connected_socket(
-        listener: &tokio::net::TcpListener,
-        options: ConnectOptions,
-    ) -> TcpStream {
-        let port = listener
-            .local_addr()
-            .expect("待ち受けアドレスを取得できません")
-            .port();
-        let options = ConnectOptions { port, ..options };
-        match connect_stream(&options)
-            .await
-            .expect("ローカルの待ち受けに接続できません")
-        {
-            ConnectionStream::Plain(stream) => stream,
-            _ => panic!("TCP 接続のはずが別の種類の接続になりました"),
+    /// conninfo 形式の接続文字列のパースを検証する。
+    #[test]
+    fn test_from_conninfo() {
+        let options = ConnectOptions::from_conninfo(
+            "host=db.example.com port=5433 dbname=mydb user=alice password='pa ss' sslmode=verify-full connect_timeout=30 application_name='my app'",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.host, "db.example.com");
+        assert_eq!(options.port, 5433);
+        assert_eq!(options.database.as_deref(), Some("mydb"));
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.password, b"pa ss");
+        assert_eq!(options.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(options.connect_timeout, Duration::from_secs(30));
+        assert_eq!(options.application_name.as_deref(), Some("my app"));
+    }
+
+    /// conninfo 形式の引用符のエスケープを検証する。
+    #[test]
+    fn test_from_conninfo_quotes() {
+        // バックスラッシュエスケープと '' による引用符の表現。
+        // libpq と同じく、引用符内のバックスラッシュは次の文字を
+        // エスケープするため、Windows のパスはそのままでは使えない。
+        let options = ConnectOptions::from_conninfo(
+            "user=alice password='it''s ok' sslrootcert='/etc/ssl/certs/ca.pem'",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.password, b"it's ok");
+        assert_eq!(options.ssl_ca.as_deref(), Some("/etc/ssl/certs/ca.pem"));
+    }
+
+    /// conninfo 形式の `=` 前後の空白と引用符なしのエスケープを検証する。
+    #[test]
+    fn test_from_conninfo_whitespace_and_unquoted_escapes() {
+        let options = ConnectOptions::from_conninfo(
+            "host = localhost port= 5432 user = alice password=a\\ b",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.host, "localhost");
+        assert_eq!(options.port, 5432);
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.password, b"a b");
+
+        // 末尾のバックスラッシュは不正。
+        assert!(ConnectOptions::from_conninfo("password=a\\").is_err());
+        // キーが空の場合は不正。
+        assert!(ConnectOptions::from_conninfo("=value").is_err());
+    }
+
+    /// conninfo 形式で sslmode の全バリアントを検証する。
+    #[test]
+    fn test_from_conninfo_sslmode() {
+        for (mode, expected) in [
+            ("disable", SslMode::Disabled),
+            ("require", SslMode::Required),
+            ("verify-ca", SslMode::VerifyCa),
+            ("verify-full", SslMode::VerifyFull),
+        ] {
+            let options = ConnectOptions::from_conninfo(&format!("sslmode={}", mode))
+                .expect("パースに成功しました");
+            assert_eq!(
+                options.ssl_mode, expected,
+                "sslmode={} が一致しません",
+                mode
+            );
         }
     }
 
-    /// キープアライブと TCP_USER_TIMEOUT の設定が、実際のソケットに反映されることを確認する。
-    #[tokio::test]
-    async fn test_connect_stream_applies_tcp_settings() {
-        // 接続はカーネルの待ち行列で確立するため、accept しなくてよい。
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("ローカルで待ち受けできません");
-        let base = ConnectOptions {
-            host: "127.0.0.1".into(),
-            ssl_mode: SslMode::Disabled,
+    /// TLS の無効化は明示したローカル接続でのみ利用できる。
+    #[test]
+    fn test_local_only_transport_policy() {
+        assert_eq!(ConnectOptions::default().ssl_mode, SslMode::VerifyFull);
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "/tmp"] {
+            let options = ConnectOptions {
+                host: host.into(),
+                ssl_mode: SslMode::Disabled,
+                ..ConnectOptions::default()
+            };
+            assert!(
+                Connection::connect(options).is_ok(),
+                "明示したローカル接続が拒否されました"
+            );
+        }
+        for host in ["db.example.com", "192.0.2.1"] {
+            let options = ConnectOptions {
+                host: host.into(),
+                ssl_mode: SslMode::Disabled,
+                ..ConnectOptions::default()
+            };
+            assert!(
+                Connection::connect(options).is_err(),
+                "許可されない平文接続を受理しました"
+            );
+        }
+        assert!(
+            Connection::connect(ConnectOptions {
+                host: "/tmp".into(),
+                ..ConnectOptions::default()
+            })
+            .is_err(),
+            "明示していない Unix ソケット接続を受理しました"
+        );
+        let remote = ConnectOptions::from_conninfo(
+            "host=192.0.2.1 sslmode=disable allow_insecure_remote=true",
+        )
+        .expect("リモート開発接続の設定を読めません");
+        assert!(
+            Connection::connect(remote).is_ok(),
+            "明示したリモート開発接続が拒否されました"
+        );
+        let conflicting = ConnectOptions::from_url("postgres://host?allow_insecure_remote=true")
+            .expect("URL の開発用フラグを読めません");
+        assert!(
+            Connection::connect(conflicting).is_err(),
+            "既定の TLS と互換性のない開発用フラグを受理しました"
+        );
+        for value in ["allow", "prefer"] {
+            assert!(
+                value.parse::<SslMode>().is_err(),
+                "弱い TLS モードを受理しました"
+            );
+        }
+    }
+
+    /// 接続設定が資格情報を出力せず、未対応の設定を黙って無視しないことを確認する。
+    #[test]
+    fn test_connection_configuration_is_not_leaked() {
+        let options = ConnectOptions {
+            password: "synthetic-password".into(),
+            oauth_token: Some("synthetic-bearer".into()),
             ..ConnectOptions::default()
         };
-
-        // 既定ではキープアライブを有効にし、調整値は OS の既定値のままにする。
-        let stream = connected_socket(&listener, base.clone()).await;
-        let socket = socket2::SockRef::from(&stream);
+        let debug = format!("{options:?}");
         assert!(
-            socket.keepalive().expect("SO_KEEPALIVE を読めません"),
-            "既定でキープアライブが有効になっていません"
+            !debug.contains("password") && !debug.contains("bearer"),
+            "資格情報を出力しました"
         );
-        assert!(
-            socket.tcp_nodelay().expect("TCP_NODELAY を読めません"),
-            "TCP_NODELAY が有効になっていません"
-        );
+        let error = ConnectOptions::from_conninfo("password='synthetic-password")
+            .expect_err("閉じていないパスワードを受理しました");
+        assert!(!error.to_string().contains("synthetic-password"));
+        assert!(ConnectOptions::from_conninfo("channel_binding=require").is_err());
+        assert!(ConnectOptions::from_url("postgres://host?require_auth=scram-sha-256").is_err());
+        assert!(ConnectOptions::from_url("postgres://host?password=%x0").is_err());
+    }
 
-        // keepalives=false ではキープアライブを有効にしない。
-        let stream = connected_socket(
-            &listener,
-            ConnectOptions {
-                keepalives: false,
-                ..base.clone()
-            },
-        )
-        .await;
-        assert!(
-            !socket2::SockRef::from(&stream)
-                .keepalive()
-                .expect("SO_KEEPALIVE を読めません"),
-            "keepalives=false なのにキープアライブが有効です"
-        );
-
-        // 調整値はそれぞれのソケットオプションに秒と回数で設定する。
-        let stream = connected_socket(
-            &listener,
-            ConnectOptions {
-                keepalives_idle: Some(Duration::from_secs(37)),
-                keepalives_interval: Some(Duration::from_secs(7)),
-                keepalives_count: Some(4),
-                ..base.clone()
-            },
-        )
-        .await;
-        let socket = socket2::SockRef::from(&stream);
-        assert!(socket.keepalive().expect("SO_KEEPALIVE を読めません"));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            assert_eq!(
-                socket
-                    .tcp_keepalive_time()
-                    .expect("キープアライブの無通信時間を読めません"),
-                Duration::from_secs(37)
+    /// TLS 応答と直後の未検証データが別々に届いても接続を閉じる。
+    #[test]
+    fn test_data_between_tls_acceptance_and_verified_startup() {
+        for consume_response in [false, true] {
+            let mut conn = Connection::connect(ConnectOptions {
+                user: "tester".into(),
+                ..ConnectOptions::default()
+            })
+            .expect("接続状態を作成できません");
+            conn.request_authentication_start()
+                .expect("TLS 要求を作成できません");
+            conn.feed_bytes(b"S")
+                .expect("単独の TLS 応答を受信できません");
+            if consume_response {
+                conn.request_authentication_continue()
+                    .expect("TLS 応答を読めません");
+            }
+            conn.feed_bytes(b"Z")
+                .expect_err("TLS 検証前の追加データを受理しました");
+            assert!(
+                !conn.is_open(),
+                "TLS 検証前の追加データで接続が閉じませんでした"
             );
-            assert_eq!(
-                socket
-                    .tcp_keepalive_interval()
-                    .expect("キープアライブの再送間隔を読めません"),
-                Duration::from_secs(7)
-            );
-            assert_eq!(
-                socket
-                    .tcp_keepalive_retries()
-                    .expect("キープアライブの回数を読めません"),
-                4
+            assert!(
+                conn.pop_send_queue().is_none(),
+                "送信待ちのデータが残っています"
             );
         }
+    }
 
-        // TCP_USER_TIMEOUT は Linux と Android でだけ設定でき、ほかの OS ではエラーにする。
-        let options = ConnectOptions {
-            port: listener
-                .local_addr()
-                .expect("待ち受けアドレスを取得できません")
-                .port(),
-            tcp_user_timeout: Some(Duration::from_millis(1500)),
-            ..base
+    /// 不正な入力が混じったバッチは先頭の文も送信しない。
+    #[test]
+    fn test_invalid_batch_does_not_enqueue_messages() {
+        let mut conn =
+            Connection::connect(ConnectOptions::default()).expect("接続状態を作成できません");
+        let commands = [
+            ("SELECT 1".into(), vec![]),
+            ("SELECT $1::text".into(), vec![Value::Text("a\0b".into())]),
+        ];
+        conn.send_batch(&commands)
+            .expect_err("NUL を含むテキストパラメーターを受理しました");
+        assert!(
+            conn.pop_send_queue().is_none(),
+            "先行する文の一部が残っています"
+        );
+    }
+
+    /// 起動時の追加パラメーターが予約名と重複を拒否することを検証する。
+    #[test]
+    fn test_validate_runtime_params() {
+        let valid = ConnectOptions {
+            runtime_params: vec![
+                ("search_path".to_string(), "app,public".to_string()),
+                ("statement_timeout".to_string(), "5s".to_string()),
+            ],
+            ..Default::default()
         };
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        {
-            let ConnectionStream::Plain(stream) = connect_stream(&options)
-                .await
-                .expect("tcp_user_timeout を指定した接続に失敗しました")
-            else {
-                panic!("TCP 接続のはずが別の種類の接続になりました");
-            };
+        assert!(
+            valid.validate_runtime_params().is_ok(),
+            "正しいパラメーターが拒否されました"
+        );
+
+        let empty_name = ConnectOptions {
+            runtime_params: vec![(String::new(), "x".to_string())],
+            ..Default::default()
+        };
+        assert!(
+            empty_name.validate_runtime_params().is_err(),
+            "空の名前が受理されました"
+        );
+
+        let reserved = ConnectOptions {
+            runtime_params: vec![("USER".to_string(), "x".to_string())],
+            ..Default::default()
+        };
+        assert!(
+            reserved.validate_runtime_params().is_err(),
+            "予約名が受理されました"
+        );
+
+        // `_pq_.` で始まる名前はプロトコル拡張の要求になるため拒否する。
+        let protocol_extension = ConnectOptions {
+            runtime_params: vec![(
+                "_pq_.test_protocol_negotiation".to_string(),
+                "x".to_string(),
+            )],
+            ..Default::default()
+        };
+        let error = protocol_extension
+            .validate_runtime_params()
+            .expect_err("プロトコル拡張の名前が受理されました");
+        assert_eq!(
+            error.message(),
+            "Runtime parameter `_pq_.test_protocol_negotiation` is reserved for protocol extensions",
+            "プロトコル拡張を拒否したエラーが返りませんでした"
+        );
+        // サーバーと同じく大文字と小文字を区別するため、`_PQ_.` は通常の設定として送る。
+        let uppercase_prefix = ConnectOptions {
+            runtime_params: vec![("_PQ_.custom".to_string(), "x".to_string())],
+            ..Default::default()
+        };
+        assert!(
+            uppercase_prefix.validate_runtime_params().is_ok(),
+            "プロトコル拡張ではない名前が拒否されました"
+        );
+
+        let duplicate = ConnectOptions {
+            runtime_params: vec![
+                ("search_path".to_string(), "a".to_string()),
+                ("SEARCH_PATH".to_string(), "b".to_string()),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            duplicate.validate_runtime_params().is_err(),
+            "重複した名前が受理されました"
+        );
+    }
+
+    /// 型 OID の数が引数の数と一致しない実行を拒否することを検証する。
+    #[test]
+    fn test_send_execute_typed_rejects_mismatched_types() {
+        let mut conn =
+            Connection::connect(ConnectOptions::default()).expect("接続状態を作成できません");
+        let error = conn
+            .send_execute_typed("SELECT $1", &[23], &[])
+            .expect_err("型 OID の数が引数と一致しない実行が成功しました");
+        assert_eq!(
+            error.message(),
+            "Parameter type count mismatch: expected 0, got 1",
+            "エラーメッセージが一致しません"
+        );
+        assert!(
+            conn.pop_send_queue().is_none(),
+            "拒否した実行のメッセージが送信キューに残っています"
+        );
+    }
+
+    /// conninfo 形式で不正な入力がエラーになることを検証する。
+    #[test]
+    fn test_from_conninfo_invalid() {
+        // 引用符が閉じられていない。
+        assert!(ConnectOptions::from_conninfo("password='abc").is_err());
+        // キーに対応する = がない。
+        assert!(ConnectOptions::from_conninfo("host").is_err());
+        // ポートが数値でない。
+        assert!(ConnectOptions::from_conninfo("port=abc").is_err());
+        // sslmode が不正。
+        assert!(ConnectOptions::from_conninfo("sslmode=unknown").is_err());
+    }
+
+    /// postgres:// URL のパースを検証する。
+    #[test]
+    fn test_from_url() {
+        let options = ConnectOptions::from_url(
+            "postgres://alice:secret@db.example.com:5433/mydb?sslmode=verify-full&application_name=myapp",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.password, b"secret");
+        assert_eq!(options.host, "db.example.com");
+        assert_eq!(options.port, 5433);
+        assert_eq!(options.database.as_deref(), Some("mydb"));
+        assert_eq!(options.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(options.application_name.as_deref(), Some("myapp"));
+    }
+
+    /// postgres:// URL の省略形と IPv6 を検証する。
+    #[test]
+    fn test_from_url_short_forms() {
+        // パスワードなし・ポートなし・データベースなし。
+        let options = ConnectOptions::from_url("postgres://alice@db.example.com")
+            .expect("パースに成功しました");
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.host, "db.example.com");
+        assert_eq!(options.port, DEFAULT_PORT);
+        assert_eq!(options.database, None);
+
+        // IPv6 アドレスは [::1]:5432 の形式。
+        let options = ConnectOptions::from_url("postgres://alice@[::1]:5432/db")
+            .expect("パースに成功しました");
+        assert_eq!(options.host, "::1");
+        assert_eq!(options.port, 5432);
+        assert_eq!(options.database.as_deref(), Some("db"));
+
+        // postgresql:// 接頭辞も使える。
+        let options = ConnectOptions::from_url("postgresql://alice@db.example.com")
+            .expect("パースに成功しました");
+        assert_eq!(options.host, "db.example.com");
+    }
+
+    /// postgres:// URL のパーセントエンコーディングを検証する。
+    #[test]
+    fn test_from_url_percent_encoding() {
+        let options = ConnectOptions::from_url(
+            "postgres://a%40b:p%40ss@db.example.com/my%20db?application_name=my%20app",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.user, "a@b");
+        assert_eq!(options.password, b"p@ss");
+        assert_eq!(options.database.as_deref(), Some("my db"));
+        assert_eq!(options.application_name.as_deref(), Some("my app"));
+    }
+
+    /// postgres:// URL のホストのパーセントエンコーディングと名前付きパラメータを検証する。
+    #[test]
+    fn test_from_url_encoded_host_and_named_parameters() {
+        let options = ConnectOptions::from_url("postgres://%2Fvar%2Flib%2Fpostgresql/dbname")
+            .expect("パースに成功しました");
+        assert_eq!(options.host, "/var/lib/postgresql");
+        assert_eq!(options.database.as_deref(), Some("dbname"));
+
+        let options = ConnectOptions::from_url(
+            "postgres://host/pathdb?user=alice&password=p%40ss&dbname=querydb",
+        )
+        .expect("パースに成功しました");
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.password, b"p@ss");
+        assert_eq!(options.database.as_deref(), Some("querydb"));
+
+        // URI の `+` は空白ではなくリテラルのプラス記号。
+        let options = ConnectOptions::from_url("postgres://host/db?application_name=a+b")
+            .expect("パースに成功しました");
+        assert_eq!(options.application_name.as_deref(), Some("a+b"));
+    }
+
+    /// postgres:// URL で Unix ドメインソケットのディレクトリを指定できることを検証する。
+    #[test]
+    fn test_from_url_unix_socket() {
+        let options = ConnectOptions::from_url("postgres:///mydb?host=/var/run/postgresql")
+            .expect("パースに成功しました");
+        assert_eq!(options.host, "/var/run/postgresql");
+        assert_eq!(options.database.as_deref(), Some("mydb"));
+    }
+
+    /// postgres:// URL の不正な入力を検証する。
+    #[test]
+    fn test_from_url_invalid() {
+        // postgres:// で始まらない。
+        assert!(ConnectOptions::from_url("http://example.com").is_err());
+        // ポートが数値でない。
+        assert!(ConnectOptions::from_url("postgres://host:abc/db").is_err());
+        // 不正なパーセントエンコーディング。
+        assert!(ConnectOptions::from_url("postgres://%zz@host/db").is_err());
+    }
+
+    /// sslsni と TLS のバージョンのキーを libpq と同じ名前で読み、範囲の誤りを接続前に拒否する。
+    #[test]
+    fn test_tls_settings_from_connection_string() {
+        let default = ConnectOptions::default();
+        assert_eq!(default.ssl_min_protocol_version, TlsVersion::Tls12);
+        assert_eq!(default.ssl_max_protocol_version, None);
+        assert!(default.ssl_sni, "SNI が既定で有効になっていません");
+
+        // バージョン名は大文字と小文字を区別しない。
+        let options = ConnectOptions::from_conninfo(
+            "host=db sslsni=0 ssl_min_protocol_version=tlsv1.3 ssl_max_protocol_version=TLSv1.3",
+        )
+        .expect("TLS の設定を含む接続文字列を読めません");
+        assert!(!options.ssl_sni, "sslsni=0 で無効になりません");
+        assert_eq!(options.ssl_min_protocol_version, TlsVersion::Tls13);
+        assert_eq!(options.ssl_max_protocol_version, Some(TlsVersion::Tls13));
+        // 空文字列は指定なしとして既定値に戻す。
+        let options = ConnectOptions::from_url(
+            "postgres://db?sslsni=1&ssl_min_protocol_version=&ssl_max_protocol_version=",
+        )
+        .expect("空の TLS バージョンを含む URL を読めません");
+        assert!(options.ssl_sni);
+        assert_eq!(options.ssl_min_protocol_version, TlsVersion::Tls12);
+        assert_eq!(options.ssl_max_protocol_version, None);
+
+        for (conninfo, expected) in [
+            ("sslsni=yes", "Invalid sslsni in connection string"),
+            (
+                "ssl_min_protocol_version=TLSv1.1",
+                "TLS protocol versions older than TLSv1.2 are not supported",
+            ),
+            (
+                "ssl_max_protocol_version=TLSv1",
+                "TLS protocol versions older than TLSv1.2 are not supported",
+            ),
+            (
+                "ssl_min_protocol_version=SSLv3",
+                "Unsupported TLS protocol version; use TLSv1.2 or TLSv1.3",
+            ),
+        ] {
+            let error = ConnectOptions::from_conninfo(conninfo)
+                .expect_err("不正な TLS の設定を受理しました");
+            assert_eq!(error.message(), expected, "{conninfo} のエラーが異なります");
+        }
+
+        // 最小が最大を超える範囲は、サーバーへ接続する前に拒否する。
+        let error = Connection::connect(ConnectOptions {
+            host: "db.example.com".into(),
+            ssl_min_protocol_version: TlsVersion::Tls13,
+            ssl_max_protocol_version: Some(TlsVersion::Tls12),
+            ..ConnectOptions::default()
+        })
+        .err()
+        .expect("空の TLS バージョンの範囲を受理しました");
+        assert_eq!(
+            error.message(),
+            "ssl_min_protocol_version must not be greater than ssl_max_protocol_version"
+        );
+    }
+
+    /// options を接続文字列と URL から読めることを確認する。
+    #[test]
+    fn test_options_from_connection_string() {
+        let conninfo =
+            ConnectOptions::from_conninfo("host=db options='-c search_path=app -c geqo=off'")
+                .expect("options を含む接続文字列を読めません");
+        let url = ConnectOptions::from_url(
+            "postgres://db?options=-c%20search_path%3Dapp%20-c%20geqo%3Doff",
+        )
+        .expect("options を含む URL を読めません");
+        for options in [conninfo, url] {
             assert_eq!(
-                socket2::SockRef::from(&stream)
-                    .tcp_user_timeout()
-                    .expect("TCP_USER_TIMEOUT を読めません"),
-                Some(Duration::from_millis(1500))
+                options.options.as_deref(),
+                Some("-c search_path=app -c geqo=off")
             );
         }
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        {
-            let error = match connect_stream(&options).await {
-                Ok(_) => panic!("対応していない OS で tcp_user_timeout を受け付けました"),
-                Err(error) => error,
-            };
-            assert_eq!(
-                error.message(),
-                "tcp_user_timeout is not supported on this platform"
-            );
+        assert_eq!(ConnectOptions::default().options, None);
+    }
+
+    /// キープアライブと tcp_user_timeout のキーを libpq と同じ単位で解釈することを確認する。
+    #[test]
+    fn test_tcp_settings_from_connection_string() {
+        let default = ConnectOptions::default();
+        assert!(
+            default.keepalives,
+            "キープアライブが既定で有効になっていません"
+        );
+        assert_eq!(default.keepalives_idle, None);
+        assert_eq!(default.tcp_user_timeout, None);
+
+        // 秒、秒、回数、ミリ秒の順に解釈する。接続文字列と URL で結果は同じになる。
+        let conninfo = ConnectOptions::from_conninfo(
+            "host=db.example.com keepalives=1 keepalives_idle=30 keepalives_interval=5 keepalives_count=3 tcp_user_timeout=1500",
+        )
+        .expect("TCP の設定を含む接続文字列を読めません");
+        let url = ConnectOptions::from_url(
+            "postgres://db.example.com?keepalives=1&keepalives_idle=30&keepalives_interval=5&keepalives_count=3&tcp_user_timeout=1500",
+        )
+        .expect("TCP の設定を含む URL を読めません");
+        for options in [conninfo, url] {
+            assert!(options.keepalives);
+            assert_eq!(options.keepalives_idle, Some(Duration::from_secs(30)));
+            assert_eq!(options.keepalives_interval, Some(Duration::from_secs(5)));
+            assert_eq!(options.keepalives_count, Some(3));
+            assert_eq!(options.tcp_user_timeout, Some(Duration::from_millis(1500)));
         }
+
+        // keepalives は 0 以外を有効とする。調整値の 0 は OS の既定値を表す。
+        let options = ConnectOptions::from_conninfo(
+            "keepalives=0 keepalives_idle=0 keepalives_interval=0 keepalives_count=0 tcp_user_timeout=0",
+        )
+        .expect("0 を指定した接続文字列を読めません");
+        assert!(!options.keepalives, "keepalives=0 で無効になりません");
+        assert_eq!(options.keepalives_idle, None);
+        assert_eq!(options.keepalives_interval, None);
+        assert_eq!(options.keepalives_count, None);
+        assert_eq!(options.tcp_user_timeout, None);
+        assert!(
+            ConnectOptions::from_conninfo("keepalives=2")
+                .expect("keepalives=2 を読めません")
+                .keepalives,
+            "0 以外の keepalives で有効になりません"
+        );
+
+        // 負の値、整数でない値、int に収まらない値はエラーにする。
+        for (conninfo, expected) in [
+            ("keepalives=on", "Invalid keepalives in connection string"),
+            (
+                "keepalives_idle=-1",
+                "Invalid keepalives_idle in connection string",
+            ),
+            (
+                "keepalives_interval=1.5",
+                "Invalid keepalives_interval in connection string",
+            ),
+            (
+                "keepalives_count=2147483648",
+                "Invalid keepalives_count in connection string",
+            ),
+            (
+                "tcp_user_timeout=abc",
+                "Invalid tcp_user_timeout in connection string",
+            ),
+        ] {
+            let error = ConnectOptions::from_conninfo(conninfo)
+                .expect_err("不正な TCP の設定を受理しました");
+            assert_eq!(error.message(), expected, "{conninfo} のエラーが異なります");
+        }
+        let error = ConnectOptions::from_url("postgres://host?keepalives_idle=-1")
+            .expect_err("URL の不正な TCP の設定を受理しました");
+        assert_eq!(error.message(), "Invalid keepalives_idle in URL");
+    }
+
+    /// 効かない組み合わせや範囲外の TCP の設定を、接続前にエラーにすることを確認する。
+    #[test]
+    fn test_tcp_settings_validation() {
+        let tcp = || ConnectOptions {
+            host: "db.example.com".into(),
+            ..ConnectOptions::default()
+        };
+        assert!(
+            Connection::connect(ConnectOptions {
+                keepalives_idle: Some(Duration::from_secs(30)),
+                keepalives_interval: Some(Duration::from_secs(5)),
+                keepalives_count: Some(3),
+                tcp_user_timeout: Some(Duration::from_millis(1500)),
+                ..tcp()
+            })
+            .is_ok(),
+            "正しい TCP の設定が拒否されました"
+        );
+        let cases = [
+            (
+                ConnectOptions {
+                    host: "/tmp".into(),
+                    ssl_mode: SslMode::Disabled,
+                    keepalives_idle: Some(Duration::from_secs(30)),
+                    ..ConnectOptions::default()
+                },
+                "TCP keepalive and tcp_user_timeout settings cannot be used with Unix domain sockets",
+            ),
+            (
+                ConnectOptions {
+                    host: "/tmp".into(),
+                    ssl_mode: SslMode::Disabled,
+                    tcp_user_timeout: Some(Duration::from_millis(1500)),
+                    ..ConnectOptions::default()
+                },
+                "TCP keepalive and tcp_user_timeout settings cannot be used with Unix domain sockets",
+            ),
+            (
+                ConnectOptions {
+                    keepalives: false,
+                    keepalives_count: Some(3),
+                    ..tcp()
+                },
+                "keepalives_idle, keepalives_interval and keepalives_count require keepalives",
+            ),
+            (
+                ConnectOptions {
+                    keepalives_idle: Some(Duration::ZERO),
+                    ..tcp()
+                },
+                "keepalives_idle must be a whole number of seconds between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    keepalives_interval: Some(Duration::from_millis(1500)),
+                    ..tcp()
+                },
+                "keepalives_interval must be a whole number of seconds between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    keepalives_idle: Some(Duration::from_secs(1 << 31)),
+                    ..tcp()
+                },
+                "keepalives_idle must be a whole number of seconds between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    keepalives_count: Some(0),
+                    ..tcp()
+                },
+                "keepalives_count must be between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    keepalives_count: Some(1 << 31),
+                    ..tcp()
+                },
+                "keepalives_count must be between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    tcp_user_timeout: Some(Duration::from_micros(1500)),
+                    ..tcp()
+                },
+                "tcp_user_timeout must be a whole number of milliseconds between 1 and 2147483647",
+            ),
+            (
+                ConnectOptions {
+                    tcp_user_timeout: Some(Duration::ZERO),
+                    ..tcp()
+                },
+                "tcp_user_timeout must be a whole number of milliseconds between 1 and 2147483647",
+            ),
+        ];
+        for (options, expected) in cases {
+            let error = Connection::connect(options)
+                .err()
+                .expect("不正な TCP の設定を受理しました");
+            assert_eq!(error.message(), expected);
+        }
+        // keepalives=false だけなら、Unix ドメインソケットでも受け付ける。
+        assert!(
+            Connection::connect(ConnectOptions {
+                host: "/tmp".into(),
+                ssl_mode: SslMode::Disabled,
+                keepalives: false,
+                ..ConnectOptions::default()
+            })
+            .is_ok(),
+            "Unix ドメインソケットで keepalives=false が拒否されました"
+        );
     }
 }

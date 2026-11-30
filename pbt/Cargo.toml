@@ -15,4 +15,4 @@ base64ct = { workspace = true }
 # PBT (Property-Based Testing)
 noprop = { workspace = true }
 # Sans I/O な PostgreSQL プロトコル実装
-shiguredo_postgres_core = { path = "../postgres-core" }
+shiguredo_postgres = { path = "../postgres" }

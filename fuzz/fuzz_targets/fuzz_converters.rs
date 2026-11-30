@@ -4,8 +4,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use shiguredo_postgres_core::constants::oid;
-use shiguredo_postgres_core::converters::{Value, decoder_for};
+use shiguredo_postgres::constants::oid;
+use shiguredo_postgres::converters::{Value, decoder_for};
 
 fuzz_target!(|data: &[u8]| {
     // データから導出した OID のデコーダーを任意の文字列で実行する。

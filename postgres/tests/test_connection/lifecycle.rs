@@ -4,7 +4,7 @@
 //! ReadyForQuery を境界とする同期と、準備済み文・行ストリームの進行を検証する。
 
 use super::*;
-use shiguredo_postgres_core::constants::{backend, describe};
+use shiguredo_postgres::constants::{backend, describe};
 
 #[test]
 fn malformed_ready_does_not_advance_the_sequence() {

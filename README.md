@@ -13,8 +13,8 @@
 
 `postgres-rs` は PostgreSQL クライアントの Rust 実装です。
 
-- `shiguredo_postgres` - tokio 上で動作する非同期 PostgreSQL クライアント
-- `shiguredo_postgres_core` - Sans I/O な PostgreSQL プロトコル実装
+- `shiguredo_tokio_postgres` - tokio 上で動作する非同期 PostgreSQL クライアント
+- `shiguredo_postgres` - Sans I/O な PostgreSQL プロトコル実装
 
 PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
 
@@ -100,7 +100,7 @@ crates.io には公開していません。GitHub のリポジトリを git 依�
 
 ```toml
 [dependencies]
-shiguredo_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
+shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -115,9 +115,9 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 以下はローカル開発向けの例です。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection, SslMode};
-use shiguredo_postgres::converters::Value;
-use shiguredo_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection, SslMode};
+use shiguredo_tokio_postgres::converters::Value;
+use shiguredo_tokio_postgres::cursor::Cursor;
 
 #[tokio::main]
 async fn main() {
@@ -193,8 +193,8 @@ URL ではクエリ文字列に同じキーを指定します。未対応のキ�
 `execute` は同じ SQL の文をキャッシュします。一度だけの SQL には `execute_uncached` を使います。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
 
 #[tokio::main]
 async fn main() {
@@ -238,9 +238,9 @@ while let Some(row) = conn.next_row().await? {
 `query_all` はすべての行を `Row` として返します。`Row` からは列番号か列名で、Rust の型に変換して取り出せます。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::{IpNetwork, Value};
-use shiguredo_postgres::datetime::{Interval, Timestamptz};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::{IpNetwork, Value};
+use shiguredo_tokio_postgres::datetime::{Interval, Timestamptz};
 
 #[tokio::main]
 async fn main() {
@@ -313,8 +313,8 @@ async fn main() {
 ### トランザクション
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
 
 #[tokio::main]
 async fn main() {
@@ -350,9 +350,9 @@ async fn main() {
 複数のステートメントを 1 往復で送信します。
 
 ```rust
-use shiguredo_postgres::batch::Batch;
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
+use shiguredo_tokio_postgres::batch::Batch;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
 
 #[tokio::main]
 async fn main() {
@@ -375,7 +375,7 @@ async fn main() {
 ### COPY
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 
 #[tokio::main]
 async fn main() {
@@ -404,7 +404,7 @@ async fn main() {
 ### LISTEN / NOTIFY
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 
 #[tokio::main]
 async fn main() {
@@ -427,8 +427,8 @@ async fn main() {
 タイムアウトするとサーバーにキャンセル要求を送ります。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
 use std::time::Duration;
 
 #[tokio::main]
@@ -458,13 +458,13 @@ async fn main() {
 クライアント証明書は `sslcert` と `sslkey` で指定します。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 
 #[tokio::main]
 async fn main() {
     let options = ConnectOptions::from_conninfo(
         "host=db.example.com dbname=mydb user=app \
-         sslrootcert=/etc/postgres/ca.pem sslcert=/etc/postgres/client.pem sslkey=/etc/postgres/client.key",
+         sslrootcert=/etc/tokio-postgres/ca.pem sslcert=/etc/tokio-postgres/client.pem sslkey=/etc/tokio-postgres/client.key",
     )
     .expect("接続文字列の解析に失敗しました");
     let mut conn = Connection::connect(options).await.expect("接続に失敗しました");
@@ -487,7 +487,7 @@ async fn main() {
 PostgreSQL 18 以降の OAuth 認証に対応しています。トークンの取得は利用者が行います。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 
 #[tokio::main]
 async fn main() {
@@ -519,8 +519,8 @@ async fn main() {
 ### 非同期並列クエリ
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection, SslMode};
-use shiguredo_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection, SslMode};
+use shiguredo_tokio_postgres::cursor::Cursor;
 
 #[tokio::main]
 async fn main() {
@@ -565,9 +565,9 @@ async fn main() {
 `Clean` は `DISCARD ALL` を実行するため、プリペアドステートメントは無効になります。
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection, SslMode};
-use shiguredo_postgres::cursor::Cursor;
-use shiguredo_postgres::pool::{Pool, PoolConfig, RecyclingMethod};
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection, SslMode};
+use shiguredo_tokio_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::pool::{Pool, PoolConfig, RecyclingMethod};
 
 #[tokio::main]
 async fn main() {
@@ -624,7 +624,7 @@ async fn main() {
 フックは非同期関数で、エラーを返した接続は破棄されます。
 
 ```rust
-use shiguredo_postgres::pool::PoolConfig;
+use shiguredo_tokio_postgres::pool::PoolConfig;
 
 let config = PoolConfig::default().with_after_connect(|conn| {
     Box::pin(async move {
@@ -647,7 +647,7 @@ let config = PoolConfig::default().with_after_connect(|conn| {
 gh skill install shiguredo/postgres-rs shiguredo-postgres
 ```
 
-スキルの内容は [`skills/shiguredo-postgres/SKILL.md`](skills/shiguredo-postgres/SKILL.md) を参照してください。
+スキルの内容は [`skills/shiguredo-tokio-postgres/SKILL.md`](skills/shiguredo-tokio-postgres/SKILL.md) を参照してください。
 
 ## ライセンス
 

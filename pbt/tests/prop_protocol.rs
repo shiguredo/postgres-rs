@@ -7,8 +7,8 @@
 //! バックエンドメッセージの組み立てと解析の往復が元の値を保持することを
 //! 検証する。
 
-use shiguredo_postgres_core::constants::{backend, frontend};
-use shiguredo_postgres_core::protocol::{
+use shiguredo_postgres::constants::{backend, frontend};
+use shiguredo_postgres::protocol::{
     BackendKeyData, CommandComplete, CopyResponse, DataRow, ErrorResponse, NotificationResponse,
     ParameterDescription, PostgresPacket, RowDescription, bind_message, cancel_request_message,
     close_message, copy_data_message, copy_done_message, copy_fail_message, describe_message,
@@ -215,7 +215,7 @@ fn prop_startup_message_frame() -> noprop::TestResult {
         let version = u32::from_be_bytes([message[4], message[5], message[6], message[7]]);
         assert_eq!(
             version,
-            shiguredo_postgres_core::constants::PROTOCOL_VERSION,
+            shiguredo_postgres::constants::PROTOCOL_VERSION,
             "プロトコルバージョンが不正です"
         );
         // 末尾はパラメータリストの終端 NUL。
@@ -247,7 +247,7 @@ fn prop_cancel_request_frame() -> noprop::TestResult {
         let code = u32::from_be_bytes([message[4], message[5], message[6], message[7]]);
         assert_eq!(
             code,
-            shiguredo_postgres_core::constants::CANCEL_REQUEST_CODE,
+            shiguredo_postgres::constants::CANCEL_REQUEST_CODE,
             "要求コードが不正です"
         );
         let parsed_pid = u32::from_be_bytes([message[8], message[9], message[10], message[11]]);

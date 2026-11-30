@@ -93,23 +93,23 @@ pass_filenames = false
 priority = 10
 
 # cargo test: コミットを遅くしないため pre-push でだけ実行する
-# コンテナを要する shiguredo_postgres の統合テストを除外し、軽量なテストだけ回す
+# コンテナを要する shiguredo_tokio_postgres の統合テストを除外し、軽量なテストだけ回す
 [[repos.hooks]]
 id = "cargo-test"
 name = "cargo test"
-entry = "cargo test --workspace --exclude shiguredo_postgres"
+entry = "cargo test --workspace --exclude shiguredo_tokio_postgres"
 language = "system"
 types = ["rust"]
 pass_filenames = false
 stages = ["pre-push"]
 priority = 20
 
-# shiguredo_postgres のユニットテストは pre-push で実行する
+# shiguredo_tokio_postgres のユニットテストは pre-push で実行する
 # コンテナを要する統合テストは CI でのみ実行する
 [[repos.hooks]]
 id = "cargo-test-postgres"
 name = "cargo test (postgres unit)"
-entry = "cargo test -p shiguredo_postgres --lib"
+entry = "cargo test -p shiguredo_tokio_postgres --lib"
 language = "system"
 types = ["rust"]
 pass_filenames = false

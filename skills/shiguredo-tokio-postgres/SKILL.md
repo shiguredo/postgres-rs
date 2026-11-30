@@ -1,11 +1,11 @@
 ---
-name: shiguredo-postgres
-description: 時雨堂の PostgreSQL クライアントライブラリ shiguredo_postgres の機能・API リファレンス。tokio 上の接続 (TLS / SCRAM-SHA-256 / OAuth / Unix ドメインソケット)、接続文字列と URL、クエリとプリペアドステートメント、Row による型付きの取得、Value の型変換、トランザクション、バッチ、COPY、LISTEN / NOTIFY、タイムアウトとキャンセル、コネクションプールに関する質問時に使用。
+name: shiguredo-tokio-postgres
+description: 時雨堂の PostgreSQL クライアントライブラリ shiguredo_tokio_postgres の機能・API リファレンス。tokio 上の接続 (TLS / SCRAM-SHA-256 / OAuth / Unix ドメインソケット)、接続文字列と URL、クエリとプリペアドステートメント、Row による型付きの取得、Value の型変換、トランザクション、バッチ、COPY、LISTEN / NOTIFY、タイムアウトとキャンセル、コネクションプールに関する質問時に使用。
 ---
 
-# shiguredo_postgres
+# shiguredo_tokio_postgres
 
-tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans I/O の `shiguredo_postgres_core` で実装し、TCP / TLS / Unix ドメインソケットの入出力を `shiguredo_postgres` が担う。利用者は `shiguredo_postgres` だけに依存すればよい。
+tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans I/O の `shiguredo_postgres` で実装し、TCP / TLS / Unix ドメインソケットの入出力を `shiguredo_tokio_postgres` が担う。利用者は `shiguredo_tokio_postgres` だけに依存すればよい。
 
 ## 特徴
 
@@ -17,7 +17,7 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 
 ## バージョン情報
 
-- crate 名: `shiguredo_postgres`
+- crate 名: `shiguredo_tokio_postgres`
 - バージョン: 2026.0.0
 - Rust Edition: 2024
 - 最小 Rust バージョン: 1.95
@@ -27,13 +27,13 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 
 ```toml
 [dependencies]
-shiguredo_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
+shiguredo_tokio_postgres = { git = "https://github.com/shiguredo/postgres-rs", tag = "<リリースのタグ>" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## 依存
 
-- `shiguredo_postgres_core`: Sans I/O なプロトコル実装 (同じリポジトリ)
+- `shiguredo_postgres`: Sans I/O なプロトコル実装 (同じリポジトリ)
 - `tokio`: 非同期ランタイムと TCP / Unix ドメインソケット
 - `rustls` / `tokio-rustls`: TLS (暗号は aws-lc-rs、TLS 1.2 / 1.3)
 - `rustls-platform-verifier` / `rustls-native-certs`: OS の証明書検証と信頼アンカー
@@ -205,8 +205,8 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 - 非同期フックは `with_after_connect` / `with_on_acquire` / `with_after_release` / `with_connector` で設定する。フックがエラーを返した接続は破棄する。`on_acquire` がエラーを返すと別の接続で取得をやり直す
 
 ```rust
-use shiguredo_postgres::connection::ConnectOptions;
-use shiguredo_postgres::pool::{Pool, PoolConfig, RecyclingMethod};
+use shiguredo_tokio_postgres::connection::ConnectOptions;
+use shiguredo_tokio_postgres::pool::{Pool, PoolConfig, RecyclingMethod};
 
 #[tokio::main]
 async fn main() {
@@ -253,8 +253,8 @@ async fn main() {
 ## 例
 
 ```rust
-use shiguredo_postgres::connection::{ConnectOptions, Connection};
-use shiguredo_postgres::converters::Value;
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+use shiguredo_tokio_postgres::converters::Value;
 
 #[tokio::main]
 async fn main() {
@@ -270,7 +270,7 @@ async fn main() {
         &[
             Value::Text("alice".to_string()),
             Value::Array {
-                element_type: shiguredo_postgres::constants::oid::TEXT,
+                element_type: shiguredo_tokio_postgres::constants::oid::TEXT,
                 values: vec![Value::Text("admin".to_string()), Value::Null],
             },
         ],

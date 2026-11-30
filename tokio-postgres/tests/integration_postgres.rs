@@ -11,12 +11,14 @@
 #[path = "helpers/helpers.rs"]
 mod helpers;
 
-use shiguredo_postgres::constants::oid;
-use shiguredo_postgres::converters::{IpNetwork, Value};
-use shiguredo_postgres::cursor::{Cursor, DictCursor};
-use shiguredo_postgres::datetime::{Date, FiniteInterval, Interval, Time, Timestamp, Timestamptz};
-use shiguredo_postgres::error::Error;
-use shiguredo_postgres::pool::PoolConfig;
+use shiguredo_tokio_postgres::constants::oid;
+use shiguredo_tokio_postgres::converters::{IpNetwork, Value};
+use shiguredo_tokio_postgres::cursor::{Cursor, DictCursor};
+use shiguredo_tokio_postgres::datetime::{
+    Date, FiniteInterval, Interval, Time, Timestamp, Timestamptz,
+};
+use shiguredo_tokio_postgres::error::Error;
+use shiguredo_tokio_postgres::pool::PoolConfig;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -811,7 +813,7 @@ async fn test_transaction_status() {
     let (options, _node) = helpers::build_postgres_options().await;
     let mut conn = helpers::connect(&options).await;
 
-    use shiguredo_postgres::constants::transaction_status;
+    use shiguredo_tokio_postgres::constants::transaction_status;
     assert_eq!(
         conn.transaction_status(),
         transaction_status::IDLE,
