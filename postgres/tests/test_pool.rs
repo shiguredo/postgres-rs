@@ -1505,3 +1505,95 @@ mod recycling {
         }
     }
 }
+
+/// アイドル接続の取得が LIFO で行われることを確認する。
+#[tokio::test]
+async fn test_idle_connections_are_reused_in_lifo_order() {
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 2,
+            min_idle: 0,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let first = pool.acquire().await.expect("接続の取得に失敗しました");
+    let second = pool.acquire().await.expect("接続の取得に失敗しました");
+    let first_id = first.backend_process_id();
+    let second_id = second.backend_process_id();
+    assert_ne!(
+        first_id, second_id,
+        "別々に取得した接続が同じバックエンドでした"
+    );
+
+    // 古い接続、新しい接続の順にアイドルへ戻す。
+    drop(first);
+    drop(second);
+
+    // LIFO では直近に返却した接続から再利用する。
+    let newest = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        newest.backend_process_id(),
+        second_id,
+        "直近に返却した接続が再利用されませんでした"
+    );
+    // 1 本目は保持したまま 2 本目を取り出す。返却すると同じ接続が
+    // 末尾へ戻り、次の取得でも同じ接続が返ってしまうためである。
+    let oldest = pool.acquire().await.expect("接続の取得に失敗しました");
+    assert_eq!(
+        oldest.backend_process_id(),
+        first_id,
+        "古い接続が再利用されませんでした"
+    );
+    drop(newest);
+    drop(oldest);
+    pool.close().await.expect("プールの停止に失敗しました");
+}
+
+/// 使われないアイドル接続が LIFO により期限切れで縮退することを確認する。
+#[tokio::test]
+async fn test_lifo_shrinks_unused_idle_connections() {
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 2,
+            min_idle: 1,
+            max_idle_time: Duration::from_millis(50),
+            health_check_interval: Duration::from_millis(25),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let first = pool.acquire().await.expect("接続の取得に失敗しました");
+    let second = pool.acquire().await.expect("接続の取得に失敗しました");
+    drop(first);
+    drop(second);
+
+    // 片方だけを繰り返し使う。LIFO なので同じ接続が再利用され、
+    // もう一方はアイドルのまま期限切れになる。FIFO では 2 本が交互に
+    // 使われてどちらも期限切れにならないため、破棄の発生で判別できる。
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut shrunk = false;
+    for _ in 0..40 {
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        if stat.discarded.idle_expired >= 1 && stat.idle == 1 {
+            shrunk = true;
+            drop(lease);
+            break;
+        }
+        drop(lease);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "使われないアイドル接続が縮退しませんでした"
+        );
+    }
+    assert!(shrunk, "使われないアイドル接続が縮退しませんでした");
+    pool.close().await.expect("プールの停止に失敗しました");
+}

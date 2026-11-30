@@ -327,6 +327,27 @@ impl IdleState {
         self.waiting == 0 && self.can_handoff()
     }
 
+    /// アイドル接続を末尾へ追加する。
+    ///
+    /// 先頭が最も古く、末尾が最も新しい順序を保つ。取得は末尾から行うため、
+    /// 直近まで使われていた接続が優先して再利用される。古い接続から使うと、
+    /// 生存確認の発生が増え、接続ごとのプリペアドステートメントのキャッシュも
+    /// 温まりにくく、余剰な接続が使い回されて `idle_since` が更新され続けるため、
+    /// `max_idle_time` による縮退が進まない。
+    fn push_idle(&mut self, conn: ManagedConnection) {
+        self.connections.push_back(conn);
+    }
+
+    /// 直近まで使われていたアイドル接続を末尾から取り出す。
+    fn pop_idle(&mut self) -> Option<ManagedConnection> {
+        self.connections.pop_back()
+    }
+
+    /// アイドル接続が 1 本もないかどうか。
+    fn idle_is_empty(&self) -> bool {
+        self.connections.is_empty()
+    }
+
     /// マネージャを経由せずに待機者へ接続を渡してよいかどうか。
     ///
     /// マネージャが待機者を取り出して処理している間は、先頭の待機者が
@@ -1062,12 +1083,13 @@ impl Pool {
             if !idle.can_use_fast_path() {
                 return None;
             }
-            let conn = idle.connections.pop_front()?;
+            // LIFO: 直近まで使われていた末尾の接続を優先して再利用する。
+            let conn = idle.pop_idle()?;
             // 検査に失敗しても DiscardIdle で戻せるよう、先に貸出中へ移す。
             self.inner.shared.active.fetch_add(1, Ordering::AcqRel);
             // アイドルが尽き、まだ最大接続数に余裕がある場合だけ補充を促す。
             // max_size に達している場合に起こすと、無駄な起床が増える。
-            let replenish = idle.connections.is_empty()
+            let replenish = idle.idle_is_empty()
                 && self.inner.config.min_idle > 0
                 && self.inner.shared.active.load(Ordering::Acquire) < self.inner.config.max_size;
             (conn, replenish)
@@ -1362,7 +1384,7 @@ impl PooledConnection {
                 None => {
                     // 待機者がいない場合は従来どおりアイドルキューへ戻す。
                     conn.idle_since = Some(Instant::now());
-                    idle.connections.push_back(conn);
+                    idle.push_idle(conn);
                     let _ = self.inner.shared.active.try_update(
                         Ordering::AcqRel,
                         Ordering::Acquire,
@@ -1751,9 +1773,10 @@ impl PoolManager {
                 self.shared.lock_idle().push_waiter_front(waiter);
             }
         } else {
-            conn.idle_since = Some(Instant::now());
             let mut idle = self.shared.lock_idle();
-            idle.connections.push_back(conn);
+            // 時刻と追加を同じロック区間で行い、末尾が最も新しい順序を保つ。
+            conn.idle_since = Some(Instant::now());
+            idle.push_idle(conn);
         }
     }
 
@@ -1874,7 +1897,8 @@ impl PoolManager {
         loop {
             let conn = {
                 let mut idle = self.shared.lock_idle();
-                idle.connections.pop_front()
+                // LIFO: 直近まで使われていた末尾の接続を優先して再利用する。
+                idle.pop_idle()
             };
             let conn = conn?;
             if let Some(lease) = self.make_lease(conn) {
