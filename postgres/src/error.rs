@@ -70,6 +70,12 @@ pub enum Error {
     /// 整合性エラー (クラス 23: 整合性制約違反)。
     IntegrityError(Box<ServerErrorInfo>),
 
+    /// トランザクションのロールバックを伴うエラー (クラス 40)。
+    ///
+    /// 直列化失敗 (40001) やデッドロック (40P01) が含まれる。
+    /// トランザクションをやり直せる場合があるため、プログラミングエラーとは区別する。
+    TransactionRollbackError(Box<ServerErrorInfo>),
+
     /// 内部エラー (クラス XX: 内部エラー)。
     InternalError(Box<ServerErrorInfo>),
 
@@ -136,9 +142,12 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
-            | Error::NotSupportedError(info) => Some(&info.code),
+            | Error::NotSupportedError(info) => {
+                Some(info.code.as_str()).filter(|code| !code.is_empty())
+            }
             Error::InterfaceError { .. } | Error::NeedMoreData | Error::NeedOAuthToken => None,
         }
     }
@@ -150,6 +159,7 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
             | Error::NotSupportedError(info) => &info.message,
@@ -166,6 +176,7 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
             | Error::NotSupportedError(info) => info.detail.as_deref(),
@@ -180,6 +191,7 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
             | Error::NotSupportedError(info) => info.hint.as_deref(),
@@ -194,6 +206,7 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
             | Error::NotSupportedError(info) => info.position.as_deref(),
@@ -208,6 +221,7 @@ impl Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
             | Error::NotSupportedError(info) => info.constraint.as_deref(),
@@ -223,9 +237,16 @@ impl fmt::Display for Error {
             | Error::DataError(info)
             | Error::OperationalError(info)
             | Error::IntegrityError(info)
+            | Error::TransactionRollbackError(info)
             | Error::InternalError(info)
             | Error::ProgrammingError(info)
-            | Error::NotSupportedError(info) => write!(f, "{}: {}", info.code, info.message),
+            | Error::NotSupportedError(info) => {
+                if info.code.is_empty() {
+                    write!(f, "{}", info.message)
+                } else {
+                    write!(f, "{}: {}", info.code, info.message)
+                }
+            }
             Error::InterfaceError { message } => write!(f, "{}", message),
             Error::NeedMoreData => write!(f, "Need more data"),
             Error::NeedOAuthToken => write!(f, "Need OAuth token"),
@@ -266,13 +287,63 @@ pub fn from_error_response(response: &ErrorResponse) -> Error {
         "23" => Error::IntegrityError(info),
         // クラス 42: 構文エラーまたはアクセスルール違反
         "42" => Error::ProgrammingError(info),
+        // クラス 40: トランザクションのロールバック (直列化失敗やデッドロック)
+        "40" => Error::TransactionRollbackError(info),
         // クラス XX: 内部エラー
         "XX" => Error::InternalError(info),
         // クラス 20-44 の構文・プログラミング系エラー
         "20" | "21" | "24" | "25" | "26" | "27" | "28" | "2B" | "2D" | "2F" | "34" | "38"
-        | "39" | "3B" | "3D" | "3F" | "40" | "44" => Error::ProgrammingError(info),
+        | "39" | "3B" | "3D" | "3F" | "44" => Error::ProgrammingError(info),
         // クラス 53-58, F0 の運用系エラー
         "53" | "54" | "55" | "57" | "58" | "F0" => Error::OperationalError(info),
         _ => Error::DatabaseError(info),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SQLSTATE コードを持つサーバーエラー応答を組み立てる。
+    fn response(code: &str, message: &str) -> ErrorResponse {
+        ErrorResponse {
+            code: code.to_string(),
+            message: message.to_string(),
+            ..ErrorResponse::default()
+        }
+    }
+
+    #[test]
+    fn test_client_side_error_has_no_sqlstate_and_no_leading_colon() {
+        // クライアント側のエラーは SQLSTATE を持たない。
+        let error = Error::operational("connection failed");
+        assert_eq!(error.code(), None);
+        assert_eq!(error.to_string(), "connection failed");
+
+        let error = Error::internal("protocol error");
+        assert_eq!(error.code(), None);
+        assert_eq!(error.to_string(), "protocol error");
+    }
+
+    #[test]
+    fn test_server_error_keeps_sqlstate() {
+        let error = from_error_response(&response("57014", "canceling statement"));
+        assert_eq!(error.code(), Some("57014"));
+        assert_eq!(error.to_string(), "57014: canceling statement");
+    }
+
+    #[test]
+    fn test_transaction_rollback_classes() {
+        // クラス 40 は再試行対象のトランザクションロールバックとして分類する。
+        let serialization = from_error_response(&response("40001", "could not serialize access"));
+        assert!(matches!(serialization, Error::TransactionRollbackError(_)));
+        let deadlock = from_error_response(&response("40P01", "deadlock detected"));
+        assert!(matches!(deadlock, Error::TransactionRollbackError(_)));
+        // クラス 42 はプログラミングエラーのまま。
+        let syntax = from_error_response(&response("42601", "syntax error"));
+        assert!(matches!(syntax, Error::ProgrammingError(_)));
+        // クラス 23 は整合性エラーのまま。
+        let unique = from_error_response(&response("23505", "duplicate key"));
+        assert!(matches!(unique, Error::IntegrityError(_)));
     }
 }
