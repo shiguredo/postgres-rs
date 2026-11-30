@@ -481,6 +481,39 @@ impl PoolShared {
     }
 }
 
+/// 会計カウンタが 0 から減算されてラップしたときに値を復旧し、復旧できたかを返す。
+///
+/// プールの会計カウンタは、各減算に対応する増算が完了していることを前提に減算する。
+/// 戻り値が 0 だった場合は増算と減算の対応が崩れており、カウンタは
+/// `usize::MAX` にラップしている。並行して増算された場合はその増算を
+/// 打ち消さないよう、ラップした値のときだけ 0 に戻す。
+/// ホットパスは `fetch_sub` の 1 命令に保ち、復旧は異常時だけ行う。
+///
+/// 戻り値は 0 に戻せたかどうか。並行更新で比較交換に失敗した場合は `false` を返し、
+/// 観測した値をログに残す。
+fn recover_counter_underflow(counter: &AtomicUsize, name: &'static str) -> bool {
+    match counter.compare_exchange(usize::MAX, 0, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            tracing::error!(
+                counter = name,
+                reset = true,
+                "Connection pool counter underflowed"
+            );
+            true
+        }
+        // 並行更新があれば比較交換に失敗する。その場合は増算を優先して値に触れない。
+        Err(observed) => {
+            tracing::error!(
+                counter = name,
+                observed,
+                reset = false,
+                "Connection pool counter underflowed"
+            );
+            false
+        }
+    }
+}
+
 /// プールの内部状態。
 struct PoolInner {
     request_tx: mpsc::UnboundedSender<PoolRequest>,
@@ -513,13 +546,15 @@ impl PoolInner {
     }
 
     fn lease_released(&self) {
-        let previous = self
-            .lease_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        if previous == 1 {
+        let previous = self.lease_count.fetch_sub(1, Ordering::AcqRel);
+        let mut reset = false;
+        if previous == 0 {
+            // 会計破綻はテストで検出する。リリースビルドでは記録だけに留める。
+            debug_assert!(previous > 0, "connection pool counter underflowed");
+            reset = recover_counter_underflow(&self.lease_count, "lease_count");
+        }
+        // 0 に戻せた場合も、待機者へ貸出数が 0 になったことを知らせる。
+        if previous == 1 || reset {
             self.lease_zero.notify_waiters();
         }
     }
@@ -1200,9 +1235,11 @@ impl Pool {
         let request = PoolRequest::DiscardIdle { conn, reason };
         if let Err(error) = self.inner.request_tx.send(request) {
             let active = &self.inner.shared.active;
-            let _ = active.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_sub(1))
-            });
+            let previous = active.fetch_sub(1, Ordering::AcqRel);
+            if previous == 0 {
+                debug_assert!(previous > 0, "connection pool counter underflowed");
+                let _ = recover_counter_underflow(active, "active");
+            }
             drop(error.0);
         }
     }
@@ -1506,11 +1543,12 @@ impl PooledConnection {
                     // 待機者がいない場合は従来どおりアイドルキューへ戻す。
                     conn.idle_since = Some(now);
                     idle.push_idle(conn);
-                    let _ = self.inner.shared.active.try_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |count| Some(count.saturating_sub(1)),
-                    );
+                    let active = &self.inner.shared.active;
+                    let previous = active.fetch_sub(1, Ordering::AcqRel);
+                    if previous == 0 {
+                        debug_assert!(previous > 0, "connection pool counter underflowed");
+                        let _ = recover_counter_underflow(active, "active");
+                    }
                     self.inner.lease_released();
                     None
                 }
@@ -1550,6 +1588,9 @@ impl PooledConnection {
         // 非同期コンテキスト外から返却するため、送信は同期で行う。
         // チャネルは無制限なので、ここで失敗するのはプールが閉じた場合だけ。
         if self.inner.request_tx.send(request).is_err() {
+            // マネージャがいないため、この要求は処理されない。
+            // 貸出数は既に戻してあるので、貸出中の数もここで戻す。
+            self.inner.shared.active.fetch_sub(1, Ordering::AcqRel);
             tracing::debug!("Failed to return a connection to the pool");
         }
     }
@@ -1777,12 +1818,11 @@ impl PoolManager {
     }
 
     fn release_active(&self) {
-        let _ = self
-            .shared
-            .active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_sub(1))
-            });
+        let previous = self.shared.active.fetch_sub(1, Ordering::AcqRel);
+        if previous == 0 {
+            debug_assert!(previous > 0, "connection pool counter underflowed");
+            let _ = recover_counter_underflow(&self.shared.active, "active");
+        }
     }
 
     /// 現在の状態を取得する。
@@ -2398,6 +2438,51 @@ impl PoolManager {
         self.connectors.shutdown().await;
         self.replenishers.shutdown().await;
         self.cleanups.shutdown().await;
+
+        // 以降の送信を失敗させ、バッファ済みの要求だけを取り出す。
+        // 閉じずに drain すると、drain の後に送られた要求がキューに残ったまま
+        // 捨てられ、active が減らない。
+        self.request_rx.close();
+        // 停止中にキューへ入った要求は、通常の run ループでは処理されない。
+        // ここで取り出さずに request_rx を破棄すると、Release / DiscardIdle が
+        // 持つ接続が開いたまま残り、active も減らない。待機者とアイドル接続は
+        // 上で処理済みなので、残っているのは停止と競合した返却・破棄である。
+        while let Ok(request) = self.request_rx.try_recv() {
+            match request {
+                // 返却は通常の返却と同じく、貸出数を戻してから接続を閉じる。
+                PoolRequest::Release { conn, discard } => {
+                    self.release_active();
+                    self.discard_connection(conn, discard.unwrap_or(DiscardReason::Shutdown));
+                }
+                // 高速取得の検査に失敗した接続も、貸出数を戻してから閉じる。
+                PoolRequest::DiscardIdle { conn, reason } => {
+                    self.release_active();
+                    self.discard_connection(conn, reason);
+                }
+                // 利用者の discard は、呼び出し元が貸出数の解放前にソケットを
+                // 閉じている。ここで閉じ直すと二重のクローズになるため、
+                // 貸出数と破棄の集計だけを戻す。
+                PoolRequest::Discard { reason } => {
+                    self.release_active();
+                    self.record_closed(reason);
+                }
+                // 取得・統計・リセット・停止は停止中に再処理しない。
+                // 応答先は要求の破棄で閉じるため、呼び出し元はエラーを受け取る。
+                PoolRequest::Acquire { .. }
+                | PoolRequest::TryAcquire { .. }
+                | PoolRequest::Wake
+                | PoolRequest::Stat { .. }
+                | PoolRequest::Reset { .. }
+                | PoolRequest::Close { .. } => {}
+            }
+        }
+        // 取り出した要求の接続も、shutdown から戻る前に物理クローズを終える。
+        // close_with_timeout は shutdown の完了後に返るため、この待ち合わせで
+        // 停止中に解放された接続のクローズも保証できる。
+        while self.closers.join_next().await.is_some() {
+            self.closing = self.closing.saturating_sub(1);
+            self.closed_total += 1;
+        }
 
         tracing::info!("Connection pool shutting down");
     }
@@ -3130,5 +3215,79 @@ mod tests {
         pool.close_with_timeout(Duration::from_secs(1))
             .await
             .expect("プールの停止に失敗しました");
+    }
+
+    /// 0 から減算されてラップしたカウンタを復旧できることを確認する。
+    #[test]
+    fn test_recover_counter_underflow_resets_wrapped_value() {
+        let counter = AtomicUsize::new(0);
+        // 0 から減算したときと同じ状態を作る。
+        let previous = counter.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(previous, 0, "減算前の値が 0 ではありません");
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            usize::MAX,
+            "0 からの減算でカウンタがラップしていません"
+        );
+
+        assert!(
+            recover_counter_underflow(&counter, "test_counter"),
+            "ラップしたカウンタを復旧できませんでした"
+        );
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "復旧後のカウンタが 0 ではありません"
+        );
+    }
+
+    /// 復旧の比較交換より前に値が変わった場合、その値を上書きしないことを確認する。
+    #[test]
+    fn test_recover_counter_underflow_keeps_concurrently_changed_value() {
+        let counter = AtomicUsize::new(0);
+        // 0 から減算してラップさせた後、並行更新を模して別の値にする。
+        let _ = counter.fetch_sub(1, Ordering::AcqRel);
+        counter.store(7, Ordering::Release);
+
+        assert!(
+            !recover_counter_underflow(&counter, "test_counter"),
+            "値が変わっているのに復旧に成功しました"
+        );
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            7,
+            "比較交換に失敗したのにカウンタの値を上書きしました"
+        );
+    }
+
+    /// 停止中にキューへ残った破棄要求でも、貸出数と破棄の集計が戻ることを確認する。
+    #[tokio::test]
+    async fn test_shutdown_processes_pending_discard_request() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (mut manager, inner) = test_manager(config);
+        // 貸出中の接続 1 本分を計上した状態にする。
+        manager.shared.active.store(1, Ordering::Release);
+        inner
+            .request_tx
+            .send(PoolRequest::Discard {
+                reason: DiscardReason::Shutdown,
+            })
+            .expect("停止中の破棄要求を送信できませんでした");
+
+        manager.shutdown().await;
+
+        assert_eq!(
+            manager.shared.active.load(Ordering::Acquire),
+            0,
+            "停止中に届いた破棄要求で貸出中の接続数が戻っていません"
+        );
+        assert_eq!(
+            manager.closed_total, 1,
+            "停止中に届いた破棄要求が破棄として計上されていません"
+        );
     }
 }

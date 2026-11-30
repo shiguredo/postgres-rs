@@ -403,6 +403,137 @@ async fn test_close_with_timeout_waits_for_leased_connection() {
         .expect("接続の返却後の停止に失敗しました");
 }
 
+/// 貸出・返却・破棄の競合とプール停止が会計を壊さないことを確認する。
+///
+/// 前半は複数タスクで取得・返却・破棄を繰り返し、静止後に貸出中の接続数が
+/// 0 へ戻ることを確認する。後半は貸出の反復と並行して別タスクから停止し、
+/// 停止が完了することを確認する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_close_with_timeout_under_concurrent_lease_churn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Barrier;
+
+    helpers::init_tracing();
+    let (options, _node) = helpers::build_postgres_options().await;
+    let max_size = 4;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 前半: 複数タスクから取得・返却・破棄を繰り返す。会計の検証は停止の前に
+    // 行う。停止はマネージャタスクを終了させ、その後の Pool::stat は応答先を
+    // 失うため、会計を観測できる最後の静止点で active と total を確認する。
+    let mut workers = Vec::new();
+    for index in 0..4usize {
+        let pool = pool.clone();
+        workers.push(tokio::spawn(async move {
+            for iteration in 0..16usize {
+                let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+                // 破棄と返却を混在させ、両方の減算経路を通す。
+                if (index + iteration).is_multiple_of(3) {
+                    lease.discard();
+                } else {
+                    drop(lease);
+                }
+            }
+        }));
+    }
+    for worker in workers {
+        worker.await.expect("取得・返却タスクが失敗しました");
+    }
+
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(
+        stat.active, 0,
+        "貸出・返却・破棄の反復後に貸出中の接続数が残っています"
+    );
+    assert!(stat.total <= max_size, "接続数が最大接続数を超えています");
+
+    // 後半: 全ワーカーが最初の貸出を保持した状態で停止を始める。ループ入口だけの
+    // 同期では、停止が先に立つとワーカーが 1 回も取得せずに終了し得るため、
+    // 最初の貸出の取得を 2 つ目のバリアで通知する。
+    let start = Arc::new(Barrier::new(5));
+    let leases_ready = Arc::new(Barrier::new(5));
+    let closer_spawned = Arc::new(Barrier::new(5));
+    let close_started = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for index in 0..4usize {
+        let pool = pool.clone();
+        let start = Arc::clone(&start);
+        let leases_ready = Arc::clone(&leases_ready);
+        let closer_spawned = Arc::clone(&closer_spawned);
+        let close_started = Arc::clone(&close_started);
+        workers.push(tokio::spawn(async move {
+            start.wait().await;
+            // 停止前の最初の貸出は必ず成功する。失敗すると「貸出を保持したまま
+            // 停止する」という前提が崩れるため、停止後と区別せずに panic させる。
+            let mut lease = pool
+                .acquire()
+                .await
+                .expect("停止前の接続の取得に失敗しました");
+            // 全ワーカーが貸出を保持したことを main へ知らせる。
+            leases_ready.wait().await;
+            // closer を spawn するまで最初の貸出を保持する。
+            closer_spawned.wait().await;
+
+            let mut iteration = 0usize;
+            loop {
+                if (index + iteration).is_multiple_of(2) {
+                    lease.discard();
+                } else {
+                    drop(lease);
+                }
+                iteration += 1;
+                match pool.acquire().await {
+                    Ok(next) => lease = next,
+                    // 停止が始まった後の取得失敗だけを反復の終了として扱う。
+                    Err(_) if close_started.load(Ordering::Acquire) => break,
+                    Err(error) => panic!("停止前の接続の取得に失敗しました: {error}"),
+                }
+            }
+        }));
+    }
+    // ワーカーが panic した場合にバリア待ちで停止し続けないよう、待ち時間を区切る。
+    tokio::time::timeout(Duration::from_secs(10), start.wait())
+        .await
+        .expect("ワーカーの開始を待てませんでした");
+    tokio::time::timeout(Duration::from_secs(10), leases_ready.wait())
+        .await
+        .expect("全ワーカーの貸出を待てませんでした");
+
+    let closer = tokio::spawn({
+        let pool = pool.clone();
+        let close_started = Arc::clone(&close_started);
+        async move {
+            // 停止を開始したことをワーカーへ知らせてから close を呼ぶ。
+            close_started.store(true, Ordering::Release);
+            pool.close_with_timeout(Duration::from_secs(10)).await
+        }
+    });
+    // closer を spawn したことをワーカーへ知らせ、貸出の解放を許す。
+    tokio::time::timeout(Duration::from_secs(10), closer_spawned.wait())
+        .await
+        .expect("停止タスクの起動を待てませんでした");
+    closer
+        .await
+        .expect("停止タスクが失敗しました")
+        .expect("プールの停止に失敗しました");
+
+    for worker in workers {
+        worker
+            .await
+            .expect("停止中の取得・返却タスクが失敗しました");
+    }
+}
+
 /// min_size を維持し、確立した接続数が統計に反映されることを確認する。
 #[tokio::test]
 async fn test_min_size_is_maintained() {
@@ -861,6 +992,100 @@ async fn test_close_with_timeout_waits_for_direct_handoff_lease() {
     closing
         .await
         .expect("移転した接続の返却後の停止に失敗しました");
+}
+
+/// Direct Handoff で移転した接続が停止中に返却されても、物理的に閉じられることを確認する。
+#[tokio::test]
+async fn test_close_with_timeout_closes_handoff_lease_released_during_shutdown() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use std::time::Instant;
+
+    helpers::init_tracing();
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            acquire_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+    let mut waiting = Box::pin(pool.acquire());
+    poll_fn(|cx| {
+        assert!(
+            waiting.as_mut().poll(cx).is_pending(),
+            "枠がないのに接続を取得できました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(stat.waiting, 1, "待機中の取得試行数が一致しません");
+
+    // 待機者へ直接移転した接続を、停止中に返却する。
+    drop(held);
+    let lease = poll_fn(|cx| match waiting.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending => panic!("貸出中の接続が待機者へ直接受け渡されませんでした"),
+    })
+    .await
+    .expect("待機していた接続の取得に失敗しました");
+    let pid = lease.backend_process_id();
+
+    let mut closing = Box::pin(pool.close_with_timeout(Duration::from_secs(5)));
+    // 1 回目の poll で停止要求をマネージャへ送る。
+    poll_fn(|cx| {
+        assert!(
+            closing.as_mut().poll(cx).is_pending(),
+            "移転した接続が残っているのに停止が完了しました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    // マネージャに停止要求を処理させる。停止後の問い合わせは応答先を失うため、
+    // 問い合わせ自体の結果は問わない。
+    let _ = pool.stat().await;
+    // 2 回目の poll で停止要求への応答を受け取り、貸出の返却待ちに入る。
+    poll_fn(|cx| {
+        assert!(
+            closing.as_mut().poll(cx).is_pending(),
+            "移転した接続が残っているのに停止が完了しました"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    // 停止中に返却すると、close_with_timeout が完了する。
+    drop(lease);
+    closing
+        .await
+        .expect("停止中の接続の返却後の停止に失敗しました");
+
+    // 返却した接続のバックエンドが物理的に閉じられていることを確認する。
+    let mut conn = helpers::connect(&options).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = conn
+            .query_one(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $1",
+                &[Value::Int4(pid as i32)],
+            )
+            .await
+            .expect("pg_stat_activity の参照に失敗しました");
+        if row.get::<i64>(0).expect("件数を取得できません") == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "停止中に返却した接続のバックエンドが残っています"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 待機者がキャンセルされても、返却された接続が失われないことを確認する。
