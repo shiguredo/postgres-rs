@@ -38,12 +38,20 @@ impl<'a> Cursor<'a> {
     }
 
     /// カーソルを閉じる。
+    ///
+    /// 閉じたあとの取得は `InterfaceError` になる。
+    /// バッファ済みの行を解放するだけで、通信は行わない。
     pub async fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
         // 結果はバッファードで読み込み済みのため、読み残しの回収は不要。
         self.closed = true;
+        self.fields.clear();
+        self.rows.clear();
+        self.row_number = 0;
+        self.row_count = -1;
+        self.executed = false;
         Ok(())
     }
 
@@ -67,9 +75,19 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// 前回の結果を捨てる。失敗した実行が古い行を返さないようにする。
+    fn clear_result(&mut self) {
+        self.fields.clear();
+        self.rows.clear();
+        self.row_number = 0;
+        self.row_count = -1;
+        self.executed = false;
+    }
+
     /// パラメータ付きクエリを実行する (拡張クエリプロトコル)。
     pub async fn execute(&mut self, query: &str, args: &[Value]) -> Result<i64> {
         self.check_closed()?;
+        self.clear_result();
         let affected = self.connection.execute(query, args, false).await?;
         self.refresh_result();
         self.executed = true;
@@ -79,6 +97,7 @@ impl<'a> Cursor<'a> {
     /// クエリを実行する (単純クエリプロトコル)。
     pub async fn query(&mut self, query: &str) -> Result<i64> {
         self.check_closed()?;
+        self.clear_result();
         let affected = self.connection.query(query, false).await?;
         self.refresh_result();
         self.executed = true;
@@ -109,6 +128,7 @@ impl<'a> Cursor<'a> {
 
     /// 次の行を取得する。
     pub fn fetch_one(&mut self) -> Result<Option<&Vec<Value>>> {
+        self.check_closed()?;
         self.check_executed()?;
         if self.row_number >= self.rows.len() {
             Ok(None)
@@ -121,8 +141,9 @@ impl<'a> Cursor<'a> {
 
     /// 指定行数だけ取得する。
     pub fn fetch_many(&mut self, size: usize) -> Result<Vec<&Vec<Value>>> {
+        self.check_closed()?;
         self.check_executed()?;
-        let end = (self.row_number + size).min(self.rows.len());
+        let end = self.row_number.saturating_add(size).min(self.rows.len());
         let result: Vec<_> = self.rows[self.row_number..end].iter().collect();
         self.row_number = end;
         Ok(result)
@@ -130,6 +151,7 @@ impl<'a> Cursor<'a> {
 
     /// 全行を取得する。
     pub fn fetch_all(&mut self) -> Result<Vec<&Vec<Value>>> {
+        self.check_closed()?;
         self.check_executed()?;
         let result: Vec<_> = self.rows[self.row_number..].iter().collect();
         self.row_number = self.rows.len();
@@ -142,6 +164,8 @@ pub struct DictCursor<'a> {
     inner: Cursor<'a>,
     fields: Vec<String>,
     fields_dirty: bool,
+    /// 重複した列名。取得時にエラーにして、値の取り違えを防ぐ。
+    duplicate: Option<String>,
 }
 
 impl<'a> DictCursor<'a> {
@@ -151,6 +175,7 @@ impl<'a> DictCursor<'a> {
             inner: cursor,
             fields: Vec::new(),
             fields_dirty: true,
+            duplicate: None,
         }
     }
 
@@ -161,6 +186,7 @@ impl<'a> DictCursor<'a> {
             .iter()
             .map(|d| d.name.clone())
             .collect();
+        self.duplicate = find_duplicate(&self.fields);
     }
 
     fn ensure_fields(&mut self) {
@@ -174,6 +200,7 @@ impl<'a> DictCursor<'a> {
     pub async fn execute(&mut self, query: &str, args: &[Value]) -> Result<i64> {
         let affected = self.inner.execute(query, args).await?;
         self.fields_dirty = true;
+        self.duplicate = None;
         Ok(affected)
     }
 
@@ -181,6 +208,7 @@ impl<'a> DictCursor<'a> {
     pub async fn query(&mut self, query: &str) -> Result<i64> {
         let affected = self.inner.query(query).await?;
         self.fields_dirty = true;
+        self.duplicate = None;
         Ok(affected)
     }
 
@@ -192,6 +220,11 @@ impl<'a> DictCursor<'a> {
     /// 次の行を辞書形式で取得する。
     pub fn fetch_one(&mut self) -> Result<Option<HashMap<String, Value>>> {
         self.ensure_fields();
+        if let Some(name) = &self.duplicate {
+            return Err(Error::interface(format!(
+                "Duplicate column name in result: {name}"
+            )));
+        }
         match self.inner.fetch_one()? {
             None => Ok(None),
             Some(row) => {
@@ -223,5 +256,30 @@ impl<'a> DictCursor<'a> {
             result.push(row);
         }
         Ok(result)
+    }
+}
+
+/// 重複した列名を探す。最初に見つかった名前を返す。
+fn find_duplicate(names: &[String]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_duplicate;
+
+    #[test]
+    fn test_find_duplicate() {
+        let names = ["a".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(find_duplicate(&names).as_deref(), Some("a"));
+        let unique = ["a".to_string(), "b".to_string()];
+        assert_eq!(find_duplicate(&unique), None);
+        assert_eq!(find_duplicate(&[]), None);
     }
 }

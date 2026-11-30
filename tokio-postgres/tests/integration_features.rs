@@ -6,6 +6,8 @@
 //!
 //! コンテナ上で PostgreSQL を起動し、実際のサーバーに対して動作を確認する。
 
+#![expect(clippy::panic, reason = "テストの前提が崩れた場合はテストを失敗させる")]
+
 #[path = "helpers/helpers.rs"]
 mod helpers;
 
@@ -13,7 +15,7 @@ use shiguredo_tokio_postgres::batch::Batch;
 use shiguredo_tokio_postgres::connection::Connection;
 use shiguredo_tokio_postgres::constants::oid;
 use shiguredo_tokio_postgres::converters::Value;
-use shiguredo_tokio_postgres::cursor::Cursor;
+use shiguredo_tokio_postgres::cursor::{Cursor, DictCursor};
 use shiguredo_tokio_postgres::datetime::Date;
 use shiguredo_tokio_postgres::error::Error;
 use shiguredo_tokio_postgres::pool::PoolConfig;
@@ -1183,4 +1185,60 @@ async fn count_backends(conn: &mut Connection) -> i64 {
         Value::Int8(count) => count,
         ref other => panic!("バックエンド数の型が想定外です: {:?}", other),
     }
+}
+
+/// 失敗した取得が、前回実行したクエリの行を返さないことを確認する。
+#[tokio::test]
+async fn test_cursor_does_not_return_stale_rows_after_failed_execute() {
+    let (options, _container) = helpers::build_postgres_options().await;
+    let mut conn = helpers::connect(&options).await;
+    let mut cursor = Cursor::new(&mut conn);
+    cursor
+        .execute("SELECT 1 AS one", &[])
+        .await
+        .expect("SELECT の実行に失敗しました");
+    assert_eq!(cursor.fetch_all().expect("行を取得できません").len(), 1);
+    assert!(
+        cursor
+            .execute("SELECT * FROM table_that_does_not_exist", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(cursor.fetch_all(), Err(Error::InterfaceError { .. })),
+        "失敗した実行のあとに古い行を返しました"
+    );
+}
+
+/// 閉じたカーソルからの取得を拒否することを確認する。
+#[tokio::test]
+async fn test_cursor_rejects_fetch_after_close() {
+    let (options, _container) = helpers::build_postgres_options().await;
+    let mut conn = helpers::connect(&options).await;
+    let mut cursor = Cursor::new(&mut conn);
+    cursor
+        .execute("SELECT 1 AS one", &[])
+        .await
+        .expect("SELECT の実行に失敗しました");
+    cursor.close().await.expect("カーソルを閉じられません");
+    assert!(
+        matches!(cursor.fetch_all(), Err(Error::InterfaceError { .. })),
+        "閉じたカーソルから行を取得できてしまいました"
+    );
+}
+
+/// 重複した列名を辞書形式で黙って上書きしないことを確認する。
+#[tokio::test]
+async fn test_dict_cursor_rejects_duplicate_column_names() {
+    let (options, _container) = helpers::build_postgres_options().await;
+    let mut conn = helpers::connect(&options).await;
+    let mut cursor = DictCursor::new(Cursor::new(&mut conn));
+    cursor
+        .query("SELECT 1 AS a, 2 AS a")
+        .await
+        .expect("SELECT の実行に失敗しました");
+    assert!(
+        matches!(cursor.fetch_one(), Err(Error::InterfaceError { .. })),
+        "重複した列名を黙って上書きしました"
+    );
 }
