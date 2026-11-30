@@ -395,7 +395,7 @@ impl IdleState {
     /// 取り出すまでにキャンセルされた待機者は、待ち時間を確定させて読み飛ばす。
     fn pop_waiter(&mut self, inner: Option<&PoolInner>) -> Option<Waiter> {
         loop {
-            let mut waiter = self.waiters.pop_front()?;
+            let waiter = self.waiters.pop_front()?;
             self.waiting = self.waiters.len();
             if !waiter.reply.is_closed() {
                 debug_assert_eq!(
@@ -406,7 +406,7 @@ impl IdleState {
                 return Some(waiter);
             }
             if let Some(inner) = inner {
-                record_capacity_wait(&mut waiter, Instant::now(), inner);
+                record_capacity_wait(&waiter, Instant::now(), inner);
             }
         }
     }
@@ -424,13 +424,13 @@ impl IdleState {
             return None;
         }
         loop {
-            let mut waiter = self.waiters.pop_front()?;
+            let waiter = self.waiters.pop_front()?;
             self.waiting = self.waiters.len();
             if !waiter.reply.is_closed() {
                 return Some(waiter);
             }
             if let Some(inner) = inner {
-                record_capacity_wait(&mut waiter, Instant::now(), inner);
+                record_capacity_wait(&waiter, Instant::now(), inner);
             }
         }
     }
@@ -447,7 +447,7 @@ impl IdleState {
     /// キャンセル済みの待機者を取り除き、待ち時間を確定させる。
     fn prune_canceled_waiters(&mut self, inner: Option<&PoolInner>) -> usize {
         let now = Instant::now();
-        self.waiters.retain_mut(|waiter| {
+        self.waiters.retain(|waiter| {
             if waiter.reply.is_closed() {
                 if let Some(inner) = inner {
                     record_capacity_wait(waiter, now, inner);
@@ -520,6 +520,11 @@ struct PoolInner {
     /// アイドル接続と貸出数。高速経路と共有する。
     shared: Arc<PoolShared>,
     config: PoolConfig,
+    /// プールの起動時刻。
+    ///
+    /// 枠待ちの計測時刻は、この時刻からの経過ナノ秒に 1 を足した値で表す。
+    /// 0 を未設定として扱うためである。
+    started_at: Instant,
     /// プールが閉じられたかどうか。
     closed: AtomicBool,
     /// マネージャの外で生存確認した接続もリセット前の世代なら貸し出さない。
@@ -541,6 +546,14 @@ struct PoolInner {
 }
 
 impl PoolInner {
+    /// プール起動時刻からの経過ナノ秒に 1 を足した値を返す。
+    ///
+    /// 枠待ちの共有状態は 0 を未設定として扱うため、1 を足す。
+    /// 経過時間が u64 の上限を超える場合は上限に丸める。
+    fn elapsed_nanos(&self, at: Instant) -> u64 {
+        elapsed_nanos_since(self.started_at, at)
+    }
+
     fn lease_acquired(&self) {
         self.lease_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -764,20 +777,51 @@ impl ManagedConnection {
     }
 }
 
-/// 取得試行の応答先と、枠待ちを計測するための情報。
-struct Waiter {
-    reply: oneshot::Sender<Result<PooledConnection>>,
-    canceled_at: oneshot::Receiver<Instant>,
-    queued_at: Option<Instant>,
+/// 枠待ちの開始時刻とキャンセル時刻を共有する状態。
+///
+/// 待機者を消費するマネージャや Direct Handoff と、取得 Future が同じ
+/// `Arc` を参照する。時刻はプール起動時刻からの経過ナノ秒に 1 を足した
+/// 値で表し、0 を未設定として扱う。
+#[derive(Default)]
+struct CapacityWait {
+    /// 待機者キューへ入った時刻。
+    queued_at_nanos: AtomicU64,
+    /// 取得 Future が破棄された時刻。
+    canceled_at_nanos: AtomicU64,
+    /// 枠待ちの計上を確定したかどうか。
+    ///
+    /// 待機者を消費する経路は複数あるため、計上が 1 回だけになるよう
+    /// 確定処理が比較交換で立てる。
+    recorded: AtomicBool,
 }
 
-/// 取得 Future が破棄された時刻をマネージャに残す。
-struct AcquireCancellation(Option<oneshot::Sender<Instant>>);
+/// 取得試行の応答先と、枠待ちを計測するための共有状態。
+struct Waiter {
+    reply: oneshot::Sender<Result<PooledConnection>>,
+    capacity_wait: Arc<CapacityWait>,
+}
+
+/// 取得 Future が破棄された時刻を共有状態へ記録する。
+///
+/// `reply_rx` より先に Drop されるよう、`Pool::request_connection` で宣言順を守る。
+/// キャンセル時刻は最初の破棄だけを記録し、以降の比較交換は失敗させる。
+struct AcquireCancellation {
+    /// 破棄時にキャンセル時刻を書く共有状態。正常に応答を受け取った場合は外す。
+    capacity_wait: Option<Arc<CapacityWait>>,
+    /// キャンセル時刻の基準になるプール起動時刻。
+    started_at: Instant,
+}
 
 impl Drop for AcquireCancellation {
     fn drop(&mut self) {
-        if let Some(sender) = self.0.take() {
-            let _ = sender.send(Instant::now());
+        if let Some(capacity_wait) = self.capacity_wait.take() {
+            let canceled_at = elapsed_nanos_since(self.started_at, Instant::now());
+            let _ = capacity_wait.canceled_at_nanos.compare_exchange(
+                0,
+                canceled_at,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }
@@ -906,6 +950,7 @@ impl Pool {
             request_tx,
             shared: Arc::clone(&shared),
             config: config.clone(),
+            started_at: Instant::now(),
             closed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             acquired_total: AtomicU64::new(0),
@@ -1293,22 +1338,24 @@ impl Pool {
     /// マネージャに接続を 1 つ要求する。
     async fn request_connection(&self) -> Result<PooledConnection> {
         let (reply, mut reply_rx) = oneshot::channel();
-        let (cancel_tx, canceled_at) = oneshot::channel();
+        let capacity_wait = Arc::new(CapacityWait::default());
         // `reply_rx` より先に Drop されるように宣言する。マネージャが応答先の
         // 閉鎖を検出した時点で、キャンセルされた時刻を取得できる。
-        let mut cancellation = AcquireCancellation(Some(cancel_tx));
+        let mut cancellation = AcquireCancellation {
+            capacity_wait: Some(Arc::clone(&capacity_wait)),
+            started_at: self.inner.started_at,
+        };
         self.inner
             .request_tx
             .send(PoolRequest::Acquire {
                 waiter: Waiter {
                     reply,
-                    canceled_at,
-                    queued_at: None,
+                    capacity_wait,
                 },
             })
             .map_err(|_| Error::interface("Connection pool manager is gone"))?;
         let result = (&mut reply_rx).await;
-        cancellation.0 = None;
+        cancellation.capacity_wait = None;
         result.map_err(|_| Error::interface("Connection pool manager is gone"))?
     }
 
@@ -1525,12 +1572,12 @@ impl PooledConnection {
                 return false;
             }
             match idle.take_handoff_waiter(Some(self.inner.as_ref())) {
-                Some(mut waiter) => {
+                Some(waiter) => {
                     // 貸出をそのまま移転するため、送り手と受け手を合わせた
                     // `active` と `lease_count` は増減しない。直ちに貸し出すので
                     // アイドル時刻は付けない。
                     conn.idle_since = None;
-                    record_capacity_wait(&mut waiter, now, &self.inner);
+                    record_capacity_wait(&waiter, now, &self.inner);
                     let lease = PooledConnection {
                         conn: Some(conn),
                         inner: Arc::clone(&self.inner),
@@ -1929,9 +1976,9 @@ impl PoolManager {
             return;
         }
 
-        if let Some(mut waiter) = self.pop_waiter() {
+        if let Some(waiter) = self.pop_waiter() {
             if let Some((lease, available_at)) = self.make_lease(conn, now) {
-                self.finish_wait(&mut waiter, available_at);
+                self.finish_wait(&waiter, available_at);
                 // 受信側が既に破棄されている場合、接続は Drop 経由で返却される。
                 let _ = waiter.reply.send(Ok(lease));
                 self.shared.lock_idle().finish_dispatch();
@@ -1979,7 +2026,7 @@ impl PoolManager {
     }
 
     /// 枠待ちを終了させ、実際の待ち時間を合計に加える。
-    fn finish_wait(&self, waiter: &mut Waiter, end: Instant) {
+    fn finish_wait(&self, waiter: &Waiter, end: Instant) {
         if let Some(inner) = self.inner.upgrade() {
             record_capacity_wait(waiter, end, &inner);
         }
@@ -2018,10 +2065,19 @@ impl PoolManager {
     /// 待機者の追加とアイドル接続の確認を 1 回のロック取得で行う。アイドル接続が
     /// あれば先頭の待機者を取り出してディスパッチし、ロックを解放してから処理する。
     /// 待機キューへ入れた直後に待機者を処理し直す往復を、この同一区間の確認で置き換える。
-    fn enqueue_waiter(&mut self, mut waiter: Waiter) {
-        waiter.queued_at = Some(Instant::now());
+    fn enqueue_waiter(&mut self, waiter: Waiter) {
+        let now = Instant::now();
         let inner = self.inner.upgrade();
         if let Some(inner) = &inner {
+            // 同じ取得試行が待機をやり直すことがあるため、開始ごとに確定状態を戻す。
+            waiter
+                .capacity_wait
+                .recorded
+                .store(false, Ordering::Release);
+            waiter
+                .capacity_wait
+                .queued_at_nanos
+                .store(inner.elapsed_nanos(now), Ordering::Release);
             inner.capacity_wait_total.fetch_add(1, Ordering::Relaxed);
         }
         let popped = {
@@ -2051,12 +2107,12 @@ impl PoolManager {
     }
 
     /// 接続を貸し出すか、接続の確立に必要な枠を確保する。
-    fn try_dispatch(&mut self, mut waiter: Waiter) -> std::result::Result<(), Waiter> {
+    fn try_dispatch(&mut self, waiter: Waiter) -> std::result::Result<(), Waiter> {
         if let Some((lease, available_at)) = self.take_idle_lease() {
-            self.finish_wait(&mut waiter, available_at);
+            self.finish_wait(&waiter, available_at);
             let _ = waiter.reply.send(Ok(lease));
         } else if self.total() < self.config.max_size {
-            self.finish_wait(&mut waiter, Instant::now());
+            self.finish_wait(&waiter, Instant::now());
             self.spawn_connector(waiter);
         } else {
             return Err(waiter);
@@ -2415,8 +2471,8 @@ impl PoolManager {
     /// プールを停止する。
     async fn shutdown(&mut self) {
         let waiters = self.shared.lock_idle().take_all_waiters();
-        for mut waiter in waiters {
-            self.finish_wait(&mut waiter, Instant::now());
+        for waiter in waiters {
+            self.finish_wait(&waiter, Instant::now());
             let _ = waiter
                 .reply
                 .send(Err(Error::interface("Connection pool is closed")));
@@ -2488,21 +2544,47 @@ impl PoolManager {
     }
 }
 
-/// タイムアウトやキャンセルの時刻は、マネージャがそれを検知した時刻とは異なる。
+/// 基準時刻からの経過ナノ秒に 1 を足した値を返す。
 ///
-/// 待ち時間はアトミックへ加算する。待機者を消費するのがマネージャでも
-/// 高速返却の Direct Handoff でも、同じ規則で記録できるようにするためである。
-fn record_capacity_wait(waiter: &mut Waiter, end: Instant, inner: &PoolInner) {
-    if let Some(start) = waiter.queued_at.take() {
-        let end = waiter.canceled_at.try_recv().map_or(end, |at| at.min(end));
-        let nanos = end
-            .saturating_duration_since(start)
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64;
-        inner
-            .capacity_wait_duration_total_nanos
-            .fetch_add(nanos, Ordering::Relaxed);
+/// 枠待ちの共有状態は 0 を未設定として扱うため、1 を足す。
+/// 経過時間が u64 の上限を超える場合は上限に丸める。
+fn elapsed_nanos_since(start: Instant, at: Instant) -> u64 {
+    let elapsed = at.saturating_duration_since(start).as_nanos();
+    elapsed.min(u128::from(u64::MAX - 1)) as u64 + 1
+}
+
+/// 枠待ちを終えた取得試行の待ち時間を、1 回だけ合計へ加算する。
+///
+/// タイムアウトやキャンセルの時刻は、マネージャがそれを検知した時刻とは異なるため、
+/// 取得 Future が記録したキャンセル時刻と完了時刻のうち早い方を使う。
+/// 待機者を消費するのはマネージャと Direct Handoff の両方あるため、
+/// `recorded` の比較交換で確定できた最初の 1 回だけ加算する。
+/// キャンセル時刻がキュー投入より前の場合は、待機していない取得として 0 を加算する。
+fn record_capacity_wait(waiter: &Waiter, end: Instant, inner: &PoolInner) {
+    let capacity_wait = &waiter.capacity_wait;
+    let queued_at = capacity_wait.queued_at_nanos.load(Ordering::Acquire);
+    if queued_at == 0 {
+        // まだキューへ入っていない待機者は計上しない。確定済みにもしない。
+        return;
     }
+    if capacity_wait
+        .recorded
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let completed_at = inner.elapsed_nanos(end);
+    let canceled_at = capacity_wait.canceled_at_nanos.load(Ordering::Acquire);
+    let end = if canceled_at == 0 {
+        completed_at
+    } else {
+        completed_at.min(canceled_at)
+    };
+    let nanos = end.saturating_sub(queued_at);
+    inner
+        .capacity_wait_duration_total_nanos
+        .fetch_add(nanos, Ordering::Relaxed);
 }
 
 /// 接続を確立し、確立直後のフックまで実行する。
@@ -2631,6 +2713,7 @@ mod tests {
             request_tx,
             shared: Arc::clone(&shared),
             config: config.clone(),
+            started_at: Instant::now(),
             closed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             acquired_total: AtomicU64::new(0),
@@ -2663,6 +2746,30 @@ mod tests {
             closers: JoinSet::new(),
         };
         (manager, inner)
+    }
+
+    /// 応答先と枠待ちの共有状態を持つ待機者を作る。
+    ///
+    /// 戻り値の受信側を生かしておけば生きた待機者、drop すればキャンセル済みの
+    /// 待機者として扱える。
+    fn test_waiter() -> (Waiter, oneshot::Receiver<Result<PooledConnection>>) {
+        let (reply, reply_rx) = oneshot::channel();
+        (
+            Waiter {
+                reply,
+                capacity_wait: Arc::new(CapacityWait::default()),
+            },
+            reply_rx,
+        )
+    }
+
+    /// 確定した枠待ち時間の合計を返す。
+    fn capacity_wait_duration(inner: &PoolInner) -> Duration {
+        Duration::from_nanos(
+            inner
+                .capacity_wait_duration_total_nanos
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// 高速経路が待機者と処理中の待機者の両方を見て可否を決めることを確認する。
@@ -2701,13 +2808,8 @@ mod tests {
         // 貸出枠を使い切り、取り出した待機者への貸出が必ず失敗する状態にする。
         manager.shared.active.store(1, Ordering::Release);
 
-        let (reply, reply_rx) = oneshot::channel();
-        let (_cancel_tx, canceled_at) = oneshot::channel();
-        manager.shared.lock_idle().push_waiter_back(Waiter {
-            reply,
-            canceled_at,
-            queued_at: None,
-        });
+        let (waiter, reply_rx) = test_waiter();
+        manager.shared.lock_idle().push_waiter_back(waiter);
         {
             let idle = manager.shared.lock_idle();
             assert!(
@@ -2775,14 +2877,9 @@ mod tests {
         };
         let (mut manager, _inner) = test_manager(config);
 
-        let (reply, _reply_rx) = oneshot::channel();
         // 受信側を生かしたままにして、待機者がキャンセル扱いにならないようにする。
-        let (_cancel_tx, canceled_at) = oneshot::channel();
-        manager.shared.lock_idle().push_waiter_back(Waiter {
-            reply,
-            canceled_at,
-            queued_at: None,
-        });
+        let (waiter, _reply_rx) = test_waiter();
+        manager.shared.lock_idle().push_waiter_back(waiter);
         // 接続も貸出もないため、待機者は新しい接続の確立へ回る。
         manager.try_serve_waiters();
         assert_eq!(manager.creating, 1, "接続確立タスクが起動されていません");
@@ -2802,7 +2899,7 @@ mod tests {
         manager.connectors.shutdown().await;
     }
 
-    /// 統計の確定が遅れても、枠待ちにキャンセル後の時間を加えない。
+    /// キャンセル時刻と完了時刻のうち早い方を採用し、確定処理を繰り返さないことを確認する。
     #[test]
     fn test_capacity_wait_uses_cancellation_instant() {
         let config = PoolConfig {
@@ -2811,39 +2908,175 @@ mod tests {
             ..Default::default()
         };
         let (_manager, inner) = test_manager(config);
-        let (reply, _rx) = oneshot::channel();
-        let (cancel, canceled_at) = oneshot::channel();
-        let started = Instant::now();
-        let mut waiter = Waiter {
-            reply,
-            canceled_at,
-            queued_at: Some(started),
-        };
+        let started_at = inner.started_at;
+        let (waiter, _reply_rx) = test_waiter();
+        // キュー投入は開始直後、キャンセルは開始から 25ms とする。
+        waiter
+            .capacity_wait
+            .queued_at_nanos
+            .store(inner.elapsed_nanos(started_at), Ordering::Release);
         let elapsed = Duration::from_millis(25);
-        cancel
-            .send(started + elapsed)
-            .expect("キャンセル時刻を送信できませんでした");
-        let detected_at = started + Duration::from_secs(1);
+        assert!(
+            waiter
+                .capacity_wait
+                .canceled_at_nanos
+                .compare_exchange(
+                    0,
+                    inner.elapsed_nanos(started_at + elapsed),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            "キャンセル時刻を記録できませんでした"
+        );
+        // マネージャによるキャンセルの検知は開始から 1s 後まで遅れる。
+        let detected_at = started_at + Duration::from_secs(1);
 
-        record_capacity_wait(&mut waiter, detected_at, &inner);
+        record_capacity_wait(&waiter, detected_at, &inner);
         assert_eq!(
-            Duration::from_nanos(
-                inner
-                    .capacity_wait_duration_total_nanos
-                    .load(Ordering::Relaxed)
-            ),
+            capacity_wait_duration(&inner),
             elapsed,
             "キャンセルの検出遅れが枠待ち時間に加算されました"
         );
-        record_capacity_wait(&mut waiter, detected_at, &inner);
+        record_capacity_wait(&waiter, detected_at, &inner);
         assert_eq!(
-            Duration::from_nanos(
-                inner
-                    .capacity_wait_duration_total_nanos
-                    .load(Ordering::Relaxed)
-            ),
+            capacity_wait_duration(&inner),
             elapsed,
             "同じ枠待ち時間が重複計上されました"
+        );
+    }
+
+    /// キャンセルされずに完了した場合は、キュー投入から完了までの時間を計上することを確認する。
+    #[test]
+    fn test_capacity_wait_uses_completion_instant_without_cancellation() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let started_at = inner.started_at;
+        let (waiter, _reply_rx) = test_waiter();
+        // キュー投入は開始から 10ms、完了は開始から 60ms とする。
+        waiter.capacity_wait.queued_at_nanos.store(
+            inner.elapsed_nanos(started_at + Duration::from_millis(10)),
+            Ordering::Release,
+        );
+
+        record_capacity_wait(&waiter, started_at + Duration::from_millis(60), &inner);
+        assert_eq!(
+            capacity_wait_duration(&inner),
+            Duration::from_millis(50),
+            "完了までの枠待ち時間が計上されませんでした"
+        );
+    }
+
+    /// キュー投入前にキャンセルされた取得を、待機した取得として計上しないことを確認する。
+    #[test]
+    fn test_capacity_wait_ignores_cancellation_before_queueing() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let started_at = inner.started_at;
+        let (waiter, _reply_rx) = test_waiter();
+
+        // キューへ入る前の確定では、計上も確定もしない。
+        record_capacity_wait(&waiter, started_at + Duration::from_millis(5), &inner);
+        assert_eq!(
+            capacity_wait_duration(&inner),
+            Duration::ZERO,
+            "待機していない取得の枠待ち時間が計上されました"
+        );
+        assert!(
+            !waiter.capacity_wait.recorded.load(Ordering::Acquire),
+            "キューへ入る前の確定で待機が計上済みになりました"
+        );
+
+        // キューへ入った後の確定では、待ち時間が計上される。
+        waiter.capacity_wait.queued_at_nanos.store(
+            inner.elapsed_nanos(started_at + Duration::from_millis(10)),
+            Ordering::Release,
+        );
+        record_capacity_wait(&waiter, started_at + Duration::from_millis(30), &inner);
+        assert_eq!(
+            capacity_wait_duration(&inner),
+            Duration::from_millis(20),
+            "キューへ入った後の待ち時間が計上されませんでした"
+        );
+    }
+
+    /// 取得 Future の破棄が最初のキャンセル時刻だけを記録することを確認する。
+    #[test]
+    fn test_acquire_cancellation_records_first_instant_only() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let capacity_wait = Arc::new(CapacityWait::default());
+        let first = AcquireCancellation {
+            capacity_wait: Some(Arc::clone(&capacity_wait)),
+            started_at: inner.started_at,
+        };
+        drop(first);
+        let recorded = capacity_wait.canceled_at_nanos.load(Ordering::Acquire);
+        assert_ne!(
+            recorded, 0,
+            "取得 Future の破棄がキャンセル時刻に記録されませんでした"
+        );
+
+        let second = AcquireCancellation {
+            capacity_wait: Some(Arc::clone(&capacity_wait)),
+            started_at: inner.started_at,
+        };
+        drop(second);
+        assert_eq!(
+            capacity_wait.canceled_at_nanos.load(Ordering::Acquire),
+            recorded,
+            "2 回目の破棄で最初のキャンセル時刻が上書きされました"
+        );
+    }
+
+    /// Direct Handoff で消費した待機者を、別の経路の確定処理が重複計上しないことを確認する。
+    #[test]
+    fn test_capacity_wait_direct_handoff_records_once() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        let started_at = inner.started_at;
+        let (waiter, _reply_rx) = test_waiter();
+        // キュー投入時刻を開始直後として記録する。
+        waiter
+            .capacity_wait
+            .queued_at_nanos
+            .store(inner.elapsed_nanos(started_at), Ordering::Release);
+        let mut idle = IdleState::new(VecDeque::new());
+        idle.push_waiter_back(waiter);
+
+        // Direct Handoff の完了側と同じ順序で待機者を取り出し、待ち時間を確定する。
+        let waiter = idle
+            .take_handoff_waiter(Some(inner.as_ref()))
+            .expect("生きた待機者を取り出せませんでした");
+        record_capacity_wait(&waiter, started_at + Duration::from_millis(30), &inner);
+        assert_eq!(
+            capacity_wait_duration(&inner),
+            Duration::from_millis(30),
+            "Direct Handoff の枠待ち時間が計上されませんでした"
+        );
+
+        // 待機者の掃除など、別の経路から同じ待機者の確定処理が走っても増えない。
+        record_capacity_wait(&waiter, started_at + Duration::from_millis(90), &inner);
+        assert_eq!(
+            capacity_wait_duration(&inner),
+            Duration::from_millis(30),
+            "同じ待機者の枠待ち時間が重複計上されました"
         );
     }
 
@@ -2857,13 +3090,8 @@ mod tests {
         };
         let (_manager, inner) = test_manager(config);
         let mut idle = IdleState::new(VecDeque::new());
-        let (reply, _reply_rx) = oneshot::channel();
-        let (_cancel_tx, canceled_at) = oneshot::channel();
-        idle.push_waiter_back(Waiter {
-            reply,
-            canceled_at,
-            queued_at: None,
-        });
+        let (waiter, _reply_rx) = test_waiter();
+        idle.push_waiter_back(waiter);
 
         // マネージャが先頭の待機者を取り出している間は、2 番目の待機者へ
         // 渡して順序を崩さないよう Direct Handoff を行わない。
@@ -2912,19 +3140,19 @@ mod tests {
         };
         let (_manager, inner) = test_manager(config);
         let mut idle = IdleState::new(VecDeque::new());
-        let (reply, reply_rx) = oneshot::channel();
-        let (cancel, canceled_at) = oneshot::channel();
-        let started = Instant::now();
-        idle.push_waiter_back(Waiter {
-            reply,
-            canceled_at,
-            queued_at: Some(started),
-        });
+        let (waiter, reply_rx) = test_waiter();
+        let capacity_wait = Arc::clone(&waiter.capacity_wait);
+        let started_at = inner.started_at;
+        // キュー投入時刻を開始直後として記録する。
+        capacity_wait
+            .queued_at_nanos
+            .store(inner.elapsed_nanos(started_at), Ordering::Release);
+        idle.push_waiter_back(waiter);
         drop(reply_rx);
         let elapsed = Duration::from_millis(10);
-        cancel
-            .send(started + elapsed)
-            .expect("キャンセル時刻を送信できませんでした");
+        capacity_wait
+            .canceled_at_nanos
+            .store(inner.elapsed_nanos(started_at + elapsed), Ordering::Release);
 
         assert!(
             idle.take_handoff_waiter(Some(inner.as_ref())).is_none(),
@@ -2935,10 +3163,7 @@ mod tests {
             "キャンセル済みの待機者が待機キューに残っています"
         );
         assert!(
-            inner
-                .capacity_wait_duration_total_nanos
-                .load(Ordering::Relaxed)
-                > 0,
+            capacity_wait_duration(&inner) > Duration::ZERO,
             "キャンセル済みの待機者の枠待ち時間が記録されていません"
         );
     }
