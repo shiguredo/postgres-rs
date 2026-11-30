@@ -1,7 +1,7 @@
 # プールのアイドル接続取得を FIFO から LIFO に変更する
 
 - Created: 2026-11-25
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-11-30
 - Branch: develop
 - Polished: 2026-11-30
 
@@ -41,3 +41,9 @@ FIFO では取得のたびに最も古い接続が選ばれるため、次の性
 - ping の抑制は公開された統計がないため完了条件に含めない。LIFO の構造テストと、`T < PING_AFTER_IDLE < N * T` という条件の明記で代替する
 - プリペアドステートメントキャッシュのヒット率は測定手段がないため完了条件に含めない
 - `postgres/tests/test_pool.rs` と `postgres/src/pool.rs` の既存テストがすべて通ること
+
+## 解決方法
+
+- `Pool::try_fast_acquire` と `PoolManager::take_idle_lease` のアイドル接続の取り出しを `pop_back` に変更し、直近まで使われていた接続を優先する LIFO にした
+- `IdleState` に `push_idle` / `pop_idle` / `idle_is_empty` を追加し、アイドルキューの操作と「先頭が最も古く、末尾が最も新しい」順序の不変条件を 1 箇所に集約した
+- `postgres/tests/test_pool.rs` に、`backend_process_id` で再利用順を確認する LIFO のテストと、使われない接続が `max_idle_time` で縮退することを確認するテストを追加した
