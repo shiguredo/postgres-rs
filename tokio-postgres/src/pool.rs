@@ -300,12 +300,6 @@ struct IdleState {
     connections: VecDeque<ManagedConnection>,
     /// 取得要求の待機キュー。到着順に並ぶ。
     waiters: VecDeque<Waiter>,
-    /// 待機キューにいる取得要求の数。
-    ///
-    /// 高速経路は待機者を追い越さないため、この値と `dispatching` が
-    /// どちらも 0 のときだけ使う。キャンセルされた待機者も、キューから
-    /// 取り除くまでは数える。
-    waiting: usize,
     /// マネージャが待機キューから取り出して処理中の取得要求の数。
     ///
     /// 取り出した待機者を、接続の受け渡し・新規接続の確立依頼・再キューイング・
@@ -321,7 +315,6 @@ impl IdleState {
         Self {
             connections,
             waiters: VecDeque::new(),
-            waiting: 0,
             dispatching: 0,
         }
     }
@@ -331,7 +324,10 @@ impl IdleState {
     /// 待機キューに要求がある間と、マネージャが取り出した待機者を処理している間は、
     /// 待機者を追い越すことになるため使わない。
     fn can_use_fast_path(&self) -> bool {
-        self.waiting == 0 && self.can_handoff()
+        // 待機者数は `waiters` の長さを正とし、別のカウンタに複製しない。
+        // キュー操作のたびに 2 つの値を同期させる必要がなくなり、
+        // キャンセル済みの待機者もキューから消えるまで同じように数えられる。
+        self.waiters.is_empty() && self.can_handoff()
     }
 
     /// アイドル接続を末尾へ追加する。
@@ -367,7 +363,6 @@ impl IdleState {
     /// 待機者をキューの末尾へ追加する。
     fn push_waiter_back(&mut self, waiter: Waiter) {
         self.waiters.push_back(waiter);
-        self.waiting = self.waiters.len();
     }
 
     /// ディスパッチに失敗した待機者をキューの先頭へ戻し、ディスパッチの計数を戻す。
@@ -375,7 +370,6 @@ impl IdleState {
     /// このメソッドは [`IdleState::pop_waiter`] が取り出した待機者にだけ使う。
     fn push_waiter_front(&mut self, waiter: Waiter) {
         self.waiters.push_front(waiter);
-        self.waiting = self.waiters.len();
         debug_assert_eq!(
             self.dispatching, 1,
             "dispatching must be 1 when a waiter is requeued"
@@ -403,7 +397,6 @@ impl IdleState {
     fn pop_waiter(&mut self, inner: Option<&PoolInner>) -> Option<Waiter> {
         loop {
             let waiter = self.waiters.pop_front()?;
-            self.waiting = self.waiters.len();
             if !waiter.reply.is_closed() {
                 debug_assert_eq!(
                     self.dispatching, 0,
@@ -432,7 +425,6 @@ impl IdleState {
         }
         loop {
             let waiter = self.waiters.pop_front()?;
-            self.waiting = self.waiters.len();
             if !waiter.reply.is_closed() {
                 return Some(waiter);
             }
@@ -464,8 +456,7 @@ impl IdleState {
                 true
             }
         });
-        self.waiting = self.waiters.len();
-        self.waiting
+        self.waiters.len()
     }
 
     /// アイドル接続をその場で選別し、検査に失敗した接続だけを取り出す。
@@ -496,7 +487,6 @@ impl IdleState {
 
     /// 待機キューを空にし、待機者をすべて取り出す。
     fn take_all_waiters(&mut self) -> Vec<Waiter> {
-        self.waiting = 0;
         self.waiters.drain(..).collect()
     }
 }
@@ -613,15 +603,19 @@ impl PoolInner {
     /// 貸出数を 1 増やし、貸出を確定できたかを返す。
     ///
     /// `close` は `IdleState` のロックを取ってから `closed` を立てる。
-    /// 貸出の確定も同じロックの下で `closed` を確認してから数えることで、
-    /// 停止完了後に新しい貸出が増える競合を防ぐ。
-    fn lease_acquired(&self) -> bool {
+    /// `reset` も同じロックの下で世代を進める。貸出の確定も同じロックの下で
+    /// `closed` と世代を確認してから数えることで、停止完了後やリセット後に
+    /// 古い接続の貸出が増える競合を防ぐ。
+    fn lease_acquired(&self, generation: u64) -> std::result::Result<(), DiscardReason> {
         let _idle = self.shared.lock_idle();
         if self.closed.load(Ordering::Acquire) {
-            return false;
+            return Err(DiscardReason::Shutdown);
+        }
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(DiscardReason::Reset);
         }
         self.lease_count.fetch_add(1, Ordering::Relaxed);
-        true
+        Ok(())
     }
 
     fn lease_released(&self) {
@@ -858,6 +852,17 @@ impl ManagedConnection {
     }
 }
 
+/// `before_close` を呼んでから接続を物理クローズする。
+///
+/// 接続確立・後始末の中断ガードと、停止中に返却された接続の破棄で
+/// 同じ順序を使う。フックを追加したときに片方だけ漏れないよう集約する。
+fn force_close_with_before_close(conn: &mut Connection, before_close: Option<&BeforeCloseHook>) {
+    if let Some(hook) = before_close {
+        hook(conn);
+    }
+    conn.force_close();
+}
+
 /// 接続確立中にタスクが中断された接続を、フック付きで閉じるガード。
 ///
 /// `JoinSet::shutdown` は接続確立タスクを中断する。接続を確立した後、
@@ -894,10 +899,7 @@ impl PendingConnectionGuard {
 impl Drop for PendingConnectionGuard {
     fn drop(&mut self) {
         if let Some(mut conn) = self.conn.take() {
-            if let Some(hook) = &self.before_close {
-                hook(&mut conn);
-            }
-            conn.force_close();
+            force_close_with_before_close(&mut conn, self.before_close.as_ref());
         }
     }
 }
@@ -935,10 +937,7 @@ impl CleanupConnectionGuard {
 impl Drop for CleanupConnectionGuard {
     fn drop(&mut self) {
         if let Some(mut conn) = self.conn.take() {
-            if let Some(hook) = &self.before_close {
-                hook(&mut conn.conn);
-            }
-            conn.conn.force_close();
+            force_close_with_before_close(&mut conn.conn, self.before_close.as_ref());
         }
     }
 }
@@ -965,6 +964,14 @@ struct CapacityWait {
 struct Waiter {
     reply: oneshot::Sender<Result<PooledConnection>>,
     capacity_wait: Arc<CapacityWait>,
+}
+
+/// `on_acquire` 実行後の取得失敗。
+enum AcquireHookFailure {
+    /// フックが接続を拒否した。
+    Rejected(Error),
+    /// フック実行中に接続が不健全になった。
+    Invalid(DiscardReason),
 }
 
 /// 取得 Future が破棄された時刻を共有状態へ記録する。
@@ -1250,27 +1257,13 @@ impl Pool {
                 }
             }
         }
-        // 貸出フックは取得側タスクで実行する。
-        if let Some(hook) = &self.inner.config.on_acquire {
-            // フックの途中で取得 Future が破棄・panic した場合、接続が
-            // プロトコル的に中途半端な状態のまま再利用される可能性がある。
-            // フックを呼ぶ前に破棄予定を立て、完了時だけ解除する。
-            lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
-            if let Err(error) = hook(lease.connection_mut()).await {
-                tracing::debug!(error = %error, "on_acquire hook rejected a pooled connection");
-                return Ok(None);
+        match self.run_on_acquire_hook(&mut lease).await {
+            Ok(()) => {}
+            Err(AcquireHookFailure::Rejected(_)) => return Ok(None),
+            Err(AcquireHookFailure::Invalid(DiscardReason::Shutdown)) => {
+                return Err(Error::interface("Connection pool is closed"));
             }
-            // フックの実行中に寿命が尽きたり、接続が使えなくなったりする。
-            let now = Instant::now();
-            if let Err(reason) = self.check_lease(&lease, now) {
-                lease.discard_on_drop = Some(reason);
-                if matches!(reason, DiscardReason::Shutdown) {
-                    return Err(Error::interface("Connection pool is closed"));
-                }
-                return Ok(None);
-            }
-            // フックと再検査を最後まで完了した接続だけを再利用する。
-            lease.discard_on_drop = None;
+            Err(AcquireHookFailure::Invalid(_)) => return Ok(None),
         }
         self.inner.acquired_total.fetch_add(1, Ordering::Relaxed);
         Ok(Some(lease))
@@ -1332,28 +1325,16 @@ impl Pool {
                 }
             }
 
-            // 貸出フックは取得側タスクで実行する。マネージャで実行すると、
-            // フックの待ち時間が他の取得・返却を塞ぐ。
-            if let Some(hook) = &self.inner.config.on_acquire {
-                // フックの途中で取得 Future が破棄・panic しても、その接続を
-                // プールへ戻さない。完了時だけ破棄予定を解除する。
-                lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
-                if let Err(error) = hook(lease.connection_mut()).await {
-                    tracing::debug!(error = %error, "on_acquire hook rejected a pooled connection");
+            match self.run_on_acquire_hook(&mut lease).await {
+                Ok(()) => {}
+                Err(AcquireHookFailure::Rejected(error)) => {
                     rejected = Some(error);
                     continue;
                 }
-                // フックの実行中に寿命が尽きたり、接続が使えなくなったりする。
-                let now = Instant::now();
-                if let Err(reason) = self.check_lease(&lease, now) {
-                    lease.discard_on_drop = Some(reason);
-                    if matches!(reason, DiscardReason::Shutdown) {
-                        return Err(Error::interface("Connection pool is closed"));
-                    }
-                    continue;
+                Err(AcquireHookFailure::Invalid(DiscardReason::Shutdown)) => {
+                    return Err(Error::interface("Connection pool is closed"));
                 }
-                // フックと再検査を最後まで完了した接続だけを再利用する。
-                lease.discard_on_drop = None;
+                Err(AcquireHookFailure::Invalid(_)) => continue,
             }
 
             self.record_acquired(started);
@@ -1485,17 +1466,12 @@ impl Pool {
         if let Err(reason) = conn.check_idle(generation, self.inner.config.max_idle_time, now) {
             return Err((conn, reason));
         }
-        // 検査を通過した後にも停止やリセットが起こりうるため、貸し出す直前に読み直す。
-        if self.inner.closed.load(Ordering::Acquire) {
-            return Err((conn, DiscardReason::Shutdown));
-        }
-        if self.inner.generation.load(Ordering::Acquire) != generation {
-            return Err((conn, DiscardReason::Reset));
-        }
         // 貸出フックは接続を渡した後の取得側タスクで実行する。
         // ここで実行すると、フックの待ち時間がマネージャや高速経路を塞ぐ。
-        if !self.inner.lease_acquired() {
-            return Err((conn, DiscardReason::Shutdown));
+        // 停止とリセットの最終確認は、`IdleState` のロック下で
+        // `lease_acquired` が 1 回だけ行う。
+        if let Err(reason) = self.inner.lease_acquired(generation) {
+            return Err((conn, reason));
         }
         Ok(PooledConnection {
             conn: Some(conn),
@@ -1514,6 +1490,33 @@ impl Pool {
         self.inner
             .acquire_duration_total_nanos
             .fetch_add(elapsed, Ordering::Relaxed);
+    }
+
+    /// 貸出前フックを実行し、フック後の接続を再検査する。
+    ///
+    /// フック実行中に取得 Future が破棄・panic しても、途中まで実行した
+    /// 接続をプールへ戻さないよう、フックを呼ぶ前に破棄予定を立てる。
+    /// フックと再検査を最後まで完了した場合だけ破棄予定を解除する。
+    async fn run_on_acquire_hook(
+        &self,
+        lease: &mut PooledConnection,
+    ) -> std::result::Result<(), AcquireHookFailure> {
+        let Some(hook) = &self.inner.config.on_acquire else {
+            return Ok(());
+        };
+        lease.discard_on_drop = Some(DiscardReason::RejectedByHook);
+        if let Err(error) = hook(lease.connection_mut()).await {
+            tracing::debug!(error = %error, "on_acquire hook rejected a pooled connection");
+            return Err(AcquireHookFailure::Rejected(error));
+        }
+        // フックの実行中に寿命が尽きたり、接続が使えなくなったりする。
+        let now = Instant::now();
+        if let Err(reason) = self.check_lease(lease, now) {
+            lease.discard_on_drop = Some(reason);
+            return Err(AcquireHookFailure::Invalid(reason));
+        }
+        lease.discard_on_drop = None;
+        Ok(())
     }
 
     /// マネージャに接続を 1 つ要求する。
@@ -1748,14 +1751,8 @@ impl PooledConnection {
 
     fn discard_with_reason(mut self, reason: DiscardReason) {
         self.discard_on_drop = Some(reason);
-        if let Some(mut conn) = self.conn.take() {
-            if let Some(hook) = &self.inner.config.on_release {
-                hook(&conn.conn);
-            }
-            if let Some(hook) = &self.inner.config.before_close {
-                hook(&mut conn.conn);
-            }
-            conn.conn.force_close();
+        if let Some(conn) = self.conn.take() {
+            discard_managed_connection(&self.inner, conn);
         }
         self.release(PoolRequest::Discard { reason });
         tracing::debug!(?reason, "Connection discarded from pool");
@@ -1787,10 +1784,8 @@ impl PooledConnection {
         // 先頭待機者の順序が崩れる可能性があるためである。
         let handoff = {
             let mut idle = self.inner.shared.lock_idle();
-            // reset は idle ロックの中で世代を進めるため、この判定とは排他できる。
-            // close は closed をロックの外で立てるため、判定の直後に閉じることも
-            // あるが、その場合も受け手の検査が停止として破棄し、貸出数は移転で
-            // 変わらないため close_with_timeout の待ちは保たれる。
+            // reset は idle ロックの中で世代を進め、close も同じロックの中で
+            // closed を立てる。そのため、この判定と停止・リセットは排他できる。
             if self.inner.closed.load(Ordering::Acquire) || !idle.can_handoff() {
                 drop(idle);
                 self.conn = Some(conn);
@@ -1846,18 +1841,10 @@ impl PooledConnection {
         // close_with_timeout が貸出数の 0 を観測した時点で、
         // 返却された接続の物理クローズも完了していることを保証するため。
         let request = match request {
-            PoolRequest::Release { mut conn, discard }
-                if self.inner.closed.load(Ordering::Acquire) =>
-            {
+            PoolRequest::Release { conn, discard } if self.inner.closed.load(Ordering::Acquire) => {
                 // Drop が closed を読んだ後に停止が始まる競合経路でも、
                 // 通常の返却と同じフック契約を守る。
-                if let Some(hook) = &self.inner.config.on_release {
-                    hook(&conn.conn);
-                }
-                if let Some(hook) = &self.inner.config.before_close {
-                    hook(&mut conn.conn);
-                }
-                conn.conn.force_close();
+                discard_managed_connection(&self.inner, conn);
                 PoolRequest::Discard {
                     reason: discard.unwrap_or(DiscardReason::Shutdown),
                 }
@@ -1903,17 +1890,11 @@ impl Drop for PooledConnection {
         // close_with_timeout が貸出数の 0 を観測した時点で、返却された接続の
         // 物理クローズも完了していることを保証するため。
         if self.inner.closed.load(Ordering::Acquire) {
-            if let Some(mut conn) = self.conn.take() {
+            if let Some(conn) = self.conn.take() {
                 // 停止処理中でも、利用者から返却された接続は通常の返却と同じ
                 // フック契約を守る。フックを飛ばすと、接続の後始末や監査を
                 // 前提にした利用者が停止時だけ通知を受け取れなくなる。
-                if let Some(hook) = &self.inner.config.on_release {
-                    hook(&conn.conn);
-                }
-                if let Some(hook) = &self.inner.config.before_close {
-                    hook(&mut conn.conn);
-                }
-                conn.conn.force_close();
+                discard_managed_connection(&self.inner, conn);
             }
             self.release(PoolRequest::Discard {
                 reason: self.discard_on_drop.unwrap_or(DiscardReason::Shutdown),
@@ -2051,7 +2032,7 @@ impl PoolManager {
                             self.handle_release(conn, discard);
                         }
                         Some(PoolRequest::DiscardIdle { conn, reason }) => {
-                            self.release_active();
+                            self.shared.release_active();
                             self.discard_connection(conn, reason);
                             self.try_serve_waiters();
                             self.maybe_replenish();
@@ -2060,7 +2041,7 @@ impl PoolManager {
                             self.maybe_replenish();
                         }
                         Some(PoolRequest::Discard { reason }) => {
-                            self.release_active();
+                            self.shared.release_active();
                             self.record_closed(reason);
                             self.try_serve_waiters();
                             self.maybe_replenish();
@@ -2116,15 +2097,11 @@ impl PoolManager {
     }
 
     fn total_locked(&self, idle: &IdleState) -> usize {
-        idle.connections.len() + self.active() + self.creating + self.cleaning + self.closing
-    }
-
-    fn active(&self) -> usize {
-        self.shared.active.load(Ordering::Acquire)
-    }
-
-    fn release_active(&self) {
-        self.shared.release_active();
+        idle.connections.len()
+            + self.shared.active.load(Ordering::Acquire)
+            + self.creating
+            + self.cleaning
+            + self.closing
     }
 
     /// 現在の状態を取得する。
@@ -2151,12 +2128,12 @@ impl PoolManager {
         PoolStat {
             max_size: self.config.max_size,
             total: self.total_locked(&idle),
-            active: self.active(),
+            active: self.shared.active.load(Ordering::Acquire),
             idle: idle.connections.len(),
             creating: self.creating,
             cleaning: self.cleaning,
             closing: self.closing,
-            waiting: idle.waiting,
+            waiting: idle.waiters.len(),
             acquired_total,
             acquire_timeout_total,
             acquire_duration_total: Duration::from_nanos(acquire_duration_total_nanos),
@@ -2187,7 +2164,7 @@ impl PoolManager {
 
     /// 接続を返却する。
     fn handle_release(&mut self, conn: ManagedConnection, discard: Option<DiscardReason>) {
-        self.release_active();
+        self.shared.release_active();
 
         if let Some(hook) = &self.config.on_release {
             hook(&conn.conn);
@@ -2201,7 +2178,8 @@ impl PoolManager {
                 // マネージャを塞がないよう別タスクで実行する。
                 self.spawn_cleanup(conn, false);
             }
-            Ok(()) => self.offer(conn, now),
+            // 直前に同じ `now` で `conn.check` を通しているため、再検査しない。
+            Ok(()) => self.offer_checked(conn, now),
             Err(DiscardReason::TransactionNotIdle) if discard.is_none() => {
                 // プロトコルが同期済みで、開いたトランザクションがあるときだけ
                 // マネージャとは別のタスクでロールバックする。
@@ -2224,13 +2202,21 @@ impl PoolManager {
     ///
     /// `now` は呼び出し元が同じ同期区間で取得した時刻を使う。再検査と
     /// アイドル時刻の記録で別々の時刻を使わないためである。
-    fn offer(&mut self, mut conn: ManagedConnection, now: Instant) {
+    fn offer(&mut self, conn: ManagedConnection, now: Instant) {
         // 後始末から戻った接続は、再検査してからアイドルキューへ入れる。
         if let Err(reason) = conn.check(self.generation, now) {
             self.discard_connection(conn, reason);
             return;
         }
+        self.offer_checked(conn, now);
+    }
 
+    /// 共通の生存条件を検査済みの接続を、待機者へ渡すかアイドルへ追加する。
+    ///
+    /// 呼び出し側は、同じ `generation` と `now` で [`ManagedConnection::check`]
+    /// を通過済みでなければならない。同じ同期区間で同じ検査を繰り返さないため、
+    /// この事前条件を型ではなくコメントで表している。
+    fn offer_checked(&mut self, mut conn: ManagedConnection, now: Instant) {
         if let Some(waiter) = self.pop_waiter() {
             if let Some((lease, available_at)) = self.make_lease(conn, now, LeaseOrigin::Returned) {
                 self.finish_wait(&waiter, available_at);
@@ -2269,24 +2255,31 @@ impl PoolManager {
             self.discard_connection(conn, DiscardReason::Shutdown);
             return None;
         }
-        let checked = match origin {
+        match origin {
             // アイドルキューから取り出した接続だけ、アイドル期限を検査する。
-            LeaseOrigin::Idle => conn.check_idle(self.generation, self.config.max_idle_time, now),
+            LeaseOrigin::Idle => {
+                if let Err(reason) =
+                    conn.check_idle(self.generation, self.config.max_idle_time, now)
+                {
+                    self.discard_connection(conn, reason);
+                    return None;
+                }
+            }
             // 返却直後と新規確立の接続は、共通の生存条件だけを検査する。
             // 返却直後の接続に古い `idle_since` が残っていても破棄しない。
-            LeaseOrigin::Returned | LeaseOrigin::New => conn.check(self.generation, now),
-        };
-        if let Err(reason) = checked {
+            // 呼び出し元が同じ `generation` と `now` で `check` を通過済みで
+            // あるため、ここでは再検査しない。debug ビルドでは契約違反を検出する。
+            LeaseOrigin::Returned | LeaseOrigin::New => {
+                debug_assert!(
+                    conn.check(self.generation, now).is_ok(),
+                    "returned or new connection must be checked before make_lease"
+                );
+                // 貸出中の接続を、次の返却までアイドル期限の判定対象にしない。
+                conn.idle_since = None;
+            }
+        }
+        if let Err(reason) = inner.lease_acquired(self.generation) {
             self.discard_connection(conn, reason);
-            return None;
-        }
-
-        if matches!(origin, LeaseOrigin::Returned | LeaseOrigin::New) {
-            // 貸出中の接続を、次の返却までアイドル期限の判定対象にしない。
-            conn.idle_since = None;
-        }
-        if !inner.lease_acquired() {
-            self.discard_connection(conn, DiscardReason::Shutdown);
             return None;
         }
         self.shared.active.fetch_add(1, Ordering::AcqRel);
@@ -2703,7 +2696,8 @@ impl PoolManager {
                                 });
                             let _ = waiter.reply.send(response);
                         }
-                        _ => self.offer(conn, now),
+                        // 直前に同じ `now` で `conn.check` を通している。
+                        _ => self.offer_checked(conn, now),
                     },
                     Err(reason) => {
                         self.discard_connection(conn, reason);
@@ -2756,7 +2750,8 @@ impl PoolManager {
                 // 補充タスクの完了を待った後なので、時刻を取り直す。
                 let now = Instant::now();
                 match conn.check(self.generation, now) {
-                    Ok(()) => self.offer(conn, now),
+                    // 直前に同じ `now` で `conn.check` を通している。
+                    Ok(()) => self.offer_checked(conn, now),
                     Err(reason) => {
                         if !matches!(reason, DiscardReason::Reset) {
                             self.replenishment_paused = true;
@@ -2794,10 +2789,8 @@ impl PoolManager {
             Ok(Ok(conn)) => {
                 // 後始末タスクの完了を待った後なので、時刻を取り直す。
                 let now = Instant::now();
-                match conn.check(self.generation, now) {
-                    Ok(()) => self.offer(conn, now),
-                    Err(reason) => self.discard_connection(conn, reason),
-                }
+                // 検査は offer の中で 1 回だけ行う。
+                self.offer(conn, now);
             }
             Ok(Err(reason)) => self.record_closed(reason),
             Err(join_error) => {
@@ -2880,7 +2873,7 @@ impl PoolManager {
             match request {
                 // 返却は通常の返却と同じく、貸出数を戻してから接続を閉じる。
                 PoolRequest::Release { conn, discard } => {
-                    self.release_active();
+                    self.shared.release_active();
                     if let Some(hook) = &self.config.on_release {
                         hook(&conn.conn);
                     }
@@ -2888,14 +2881,14 @@ impl PoolManager {
                 }
                 // 高速取得の検査に失敗した接続も、貸出数を戻してから閉じる。
                 PoolRequest::DiscardIdle { conn, reason } => {
-                    self.release_active();
+                    self.shared.release_active();
                     self.discard_connection(conn, reason);
                 }
                 // 利用者の discard は、呼び出し元が貸出数の解放前にソケットを
                 // 閉じている。ここで閉じ直すと二重のクローズになるため、
                 // 貸出数と破棄の集計だけを戻す。
                 PoolRequest::Discard { reason } => {
-                    self.release_active();
+                    self.shared.release_active();
                     self.record_closed(reason);
                 }
                 // 取得・統計・リセット・停止は停止中に再処理しない。
@@ -3046,6 +3039,17 @@ fn unusable_connection_error(reason: DiscardReason) -> Error {
     Error::interface(format!("New pooled connection is not usable ({reason:?})"))
 }
 
+/// 返却経路から外れた接続にフックを実行し、物理クローズする。
+///
+/// `on_release` と `before_close` の順序を 1 箇所に集約する。停止中に
+/// 貸出中の接続を drop する経路でも、通常の返却と同じ順序でフックを呼ぶ。
+fn discard_managed_connection(inner: &PoolInner, mut conn: ManagedConnection) {
+    if let Some(hook) = &inner.config.on_release {
+        hook(&conn.conn);
+    }
+    force_close_with_before_close(&mut conn.conn, inner.config.before_close.as_ref());
+}
+
 /// アイドル接続をまとめて閉じる。
 async fn close_idle_connections(
     idle: VecDeque<ManagedConnection>,
@@ -3172,12 +3176,13 @@ mod tests {
             "待機者がいないのに高速経路を使えません"
         );
 
-        idle.waiting = 1;
+        let (waiter, _reply_rx) = test_waiter();
+        idle.push_waiter_back(waiter);
         assert!(
             !idle.can_use_fast_path(),
             "待機中の要求があるのに高速経路を使えました"
         );
-        idle.waiting = 0;
+        idle.take_all_waiters();
 
         idle.dispatching = 1;
         assert!(
@@ -3238,7 +3243,7 @@ mod tests {
                 idle.dispatching, 0,
                 "再キューイングの後もディスパッチの計数が残っています"
             );
-            assert_eq!(idle.waiting, 1, "待機者が待機キューへ戻っていません");
+            assert_eq!(idle.waiters.len(), 1, "待機者が待機キューへ戻っていません");
         }
 
         // キャンセル済みの待機者は読み飛ばし、処理中に数えないこと。
@@ -3253,7 +3258,8 @@ mod tests {
             "キャンセル済みの待機者を処理中に数えました"
         );
         assert_eq!(
-            idle.waiting, 0,
+            idle.waiters.len(),
+            0,
             "キャンセル済みの待機者が待機キューに残っています"
         );
     }
@@ -3280,7 +3286,7 @@ mod tests {
                 idle.dispatching, 0,
                 "ディスパッチを終えても計数が残っています"
             );
-            assert_eq!(idle.waiting, 0, "待機者が待機キューに残っています");
+            assert_eq!(idle.waiters.len(), 0, "待機者が待機キューに残っています");
             assert!(
                 idle.can_use_fast_path(),
                 "ディスパッチを終えても高速経路を使えません"
@@ -3496,7 +3502,8 @@ mod tests {
             "処理中の待機者がいるのに Direct Handoff を行いました"
         );
         assert_eq!(
-            idle.waiting, 1,
+            idle.waiters.len(),
+            1,
             "Direct Handoff の拒否で待機者が失われました"
         );
         assert_eq!(
@@ -3514,7 +3521,7 @@ mod tests {
             idle.take_handoff_waiter(Some(inner.as_ref())).is_some(),
             "処理中の待機者がいないのに Direct Handoff を行えません"
         );
-        assert_eq!(idle.waiting, 0, "待機者を取り出せませんでした");
+        assert_eq!(idle.waiters.len(), 0, "待機者を取り出せませんでした");
         assert_eq!(
             idle.dispatching, 0,
             "Direct Handoff でディスパッチの計数が加算されました"
@@ -3550,7 +3557,8 @@ mod tests {
             "キャンセル済みの待機者に接続を渡しました"
         );
         assert_eq!(
-            idle.waiting, 0,
+            idle.waiters.len(),
+            0,
             "キャンセル済みの待機者が待機キューに残っています"
         );
         assert!(
@@ -3997,11 +4005,36 @@ mod tests {
         let (_manager, inner) = test_manager(config);
         inner.closed.store(true, Ordering::Release);
 
-        assert!(!inner.lease_acquired(), "停止後の貸出確定が成功しました");
+        assert!(
+            inner.lease_acquired(0).is_err(),
+            "停止後の貸出確定が成功しました"
+        );
         assert_eq!(
             inner.lease_count.load(Ordering::Acquire),
             0,
             "停止後の貸出確定で貸出数が増えました"
+        );
+    }
+
+    /// リセットで世代が進んだ後は、古い世代の貸出確定を拒否する。
+    #[tokio::test]
+    async fn test_lease_acquired_rejects_stale_generation() {
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        };
+        let (_manager, inner) = test_manager(config);
+        inner.generation.store(1, Ordering::Release);
+
+        assert!(
+            matches!(inner.lease_acquired(0), Err(DiscardReason::Reset)),
+            "古い世代の貸出確定が拒否されませんでした"
+        );
+        assert_eq!(
+            inner.lease_count.load(Ordering::Acquire),
+            0,
+            "古い世代の貸出確定で貸出数が増えました"
         );
     }
 }

@@ -380,6 +380,50 @@ async fn test_try_acquire_returns_none_when_full() {
     pool.close().await.expect("プールの停止に失敗しました");
 }
 
+/// 高速経路の直後に返却が入った場合、マネージャ経由の即時取得でも接続を返す。
+///
+/// `on_release` を設定して高速返却を無効にし、返却要求をマネージャのキューへ
+/// 積む。同じタスクで直後に `try_acquire` を呼ぶと、高速経路ではまだアイドルが
+/// 見えないため、マネージャが返却処理の後に即時取得を処理する。
+#[tokio::test]
+async fn test_try_acquire_uses_manager_after_queued_release() {
+    use std::sync::Arc;
+
+    let (options, _node) = helpers::build_postgres_options().await;
+    let pool = helpers::start_pool(
+        &options,
+        PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            on_release: Some(Arc::new(|_conn: &Connection| {})),
+            ..Default::default()
+        },
+    )
+    .await;
+    let held = pool.acquire().await.expect("接続の取得に失敗しました");
+
+    let lease = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            drop(held);
+            pool.try_acquire().await
+        }
+    })
+    .await
+    .expect("即時取得タスクが失敗しました")
+    .expect("即時取得に失敗しました")
+    .expect("返却処理後の即時取得が接続を返しませんでした");
+    assert!(lease.connection().is_open(), "接続が開いていません");
+    drop(lease);
+
+    let stat = pool.stat().await.expect("統計の取得に失敗しました");
+    assert_eq!(
+        stat.acquired_total, 2,
+        "マネージャ経由の即時取得が貸出数に計上されていません"
+    );
+    pool.close().await.expect("プールの停止に失敗しました");
+}
+
 /// close_with_timeout が貸出中の接続の返却を待つことを確認する。
 #[tokio::test]
 async fn test_close_with_timeout_waits_for_leased_connection() {
@@ -1263,6 +1307,58 @@ mod reuse_safety {
         pool.close().await.expect("プールの停止に失敗しました");
     }
 
+    /// アイドル中にサーバー側で閉じられた接続を、ping の失敗で破棄する。
+    ///
+    /// `ping_timeout` が 0 の場合はタイムアウトを設定せずに ping する経路を通す。
+    #[tokio::test]
+    async fn test_ping_failure_discards_idle_connection() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                ping_timeout: Duration::ZERO,
+                health_check_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = lease.backend_process_id();
+        drop(lease);
+
+        // 生存確認が走るアイドル時間まで待ち、サーバー側で接続を閉じる。
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut admin = helpers::connect(&options).await;
+        admin
+            .query_one(
+                "SELECT pg_terminate_backend($1)",
+                &[Value::Int4(pid as i32)],
+            )
+            .await
+            .expect("バックエンドの終了に失敗しました");
+
+        let replacement = pool
+            .acquire()
+            .await
+            .expect("ping 失敗後の再接続に失敗しました");
+        assert_ne!(
+            replacement.backend_process_id(),
+            pid,
+            "ping に失敗した接続が再利用されました"
+        );
+        drop(replacement);
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.ping_failed, 1,
+            "ping 失敗の破棄が計上されていません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
     /// 長く貸し出した接続を待機者へ返却しても、idle 期限切れにしない。
     ///
     /// 接続はいったんアイドルへ戻してから再度借り、`max_idle_time` より長く
@@ -1392,6 +1488,35 @@ mod reuse_safety {
             "閉じていた接続の集計が一致しません"
         );
         pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 確立後フックがトランザクションを残した接続を、起動時に拒否する。
+    ///
+    /// `Pool::start` の起動時検査が接続を閉じる経路も通す。
+    #[tokio::test]
+    async fn test_after_connect_transaction_is_rejected_during_startup() {
+        let (options, _node) = helpers::build_postgres_options().await;
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 1,
+            ..Default::default()
+        }
+        .with_after_connect(|conn| {
+            Box::pin(async move {
+                conn.execute("BEGIN", &[], false).await?;
+                Ok(())
+            })
+        });
+
+        let error = Pool::start(options, config)
+            .await
+            .err()
+            .expect("トランザクション中の接続で初期化に成功しました");
+        assert_eq!(
+            error.message(),
+            "New pooled connection is not usable (TransactionNotIdle)",
+            "トランザクション中の接続を拒んだエラーが返りませんでした"
+        );
     }
 
     /// ロールバック後の返却フックが接続を閉じても、閉じた接続は貸し出さない。
@@ -2030,6 +2155,45 @@ mod recycling {
             "Custom の後始末フックが呼ばれていません"
         );
         drop(pooled);
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// Custom の後始末が失敗した接続を破棄し、統計へ計上する。
+    #[tokio::test]
+    async fn test_custom_recycling_error_discards_connection() {
+        use shiguredo_tokio_postgres::error::Error;
+
+        let (options, _node) = helpers::build_postgres_options().await;
+        let hook: ConnectionHook =
+            Arc::new(|_conn| Box::pin(async { Err(Error::interface("recycle failed in test")) }));
+        let config = PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            ..Default::default()
+        }
+        .with_recycling(RecyclingMethod::Custom(hook));
+        let pool = helpers::start_pool(&options, config).await;
+
+        let first = pool.acquire().await.expect("接続の取得に失敗しました");
+        let first_pid = first.backend_process_id();
+        drop(first);
+
+        let second = pool
+            .acquire()
+            .await
+            .expect("後始末失敗後の接続の取得に失敗しました");
+        assert_ne!(
+            second.backend_process_id(),
+            first_pid,
+            "後始末に失敗した接続が再利用されました"
+        );
+        drop(second);
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.recycle_failed, 1,
+            "後始末失敗の破棄が計上されていません"
+        );
         pool.close().await.expect("プールの停止に失敗しました");
     }
 
