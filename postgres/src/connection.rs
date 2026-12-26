@@ -90,10 +90,6 @@ pub struct ConnectOptions {
     /// 1 ミリ秒以上のミリ秒単位で指定する。Linux と Android でだけ使え、
     /// ほかの OS や Unix ドメインソケットの接続では接続時にエラーになる。
     pub tcp_user_timeout: Option<Duration>,
-    /// 開発用。`sslmode=disable` でローカル以外の TCP 接続を明示的に許可する。
-    ///
-    /// 通信は保護されない。平文パスワードと OAuth トークンはこの経路では送信しない。
-    pub allow_insecure_remote: bool,
     /// CA 証明書のファイルパス。
     ///
     /// `system` は OS 標準の証明書ストアを表し、`verify-full` でだけ指定できる。
@@ -164,7 +160,6 @@ impl std::fmt::Debug for ConnectOptions {
             .field("ssl_min_protocol_version", &self.ssl_min_protocol_version)
             .field("ssl_max_protocol_version", &self.ssl_max_protocol_version)
             .field("ssl_sni", &self.ssl_sni)
-            .field("allow_insecure_remote", &self.allow_insecure_remote)
             .field("keepalives", &self.keepalives)
             .field("keepalives_idle", &self.keepalives_idle)
             .field("keepalives_interval", &self.keepalives_interval)
@@ -196,7 +191,6 @@ impl Default for ConnectOptions {
             keepalives_interval: None,
             keepalives_count: None,
             tcp_user_timeout: None,
-            allow_insecure_remote: false,
             ssl_ca: None,
             ssl_cert: None,
             ssl_key: None,
@@ -261,20 +255,11 @@ impl ConnectOptions {
                 "Unix domain sockets require sslmode=disable",
             ));
         }
-        if self.ssl_mode == SslMode::Disabled {
-            if !self.is_local_endpoint() && !self.allow_insecure_remote {
-                return Err(Error::interface(
-                    "Unencrypted remote TCP requires allow_insecure_remote=true",
-                ));
-            }
-            if self.ssl_ca.is_some() || self.ssl_cert.is_some() || self.ssl_key.is_some() {
-                return Err(Error::interface(
-                    "TLS certificate settings cannot be used with sslmode=disable",
-                ));
-            }
-        } else if self.allow_insecure_remote {
+        if self.ssl_mode == SslMode::Disabled
+            && (self.ssl_ca.is_some() || self.ssl_cert.is_some() || self.ssl_key.is_some())
+        {
             return Err(Error::interface(
-                "allow_insecure_remote requires sslmode=disable",
+                "TLS certificate settings cannot be used with sslmode=disable",
             ));
         }
         // PostgreSQL 19 文書 §32.1.2 Parameter Key Words の sslrootcert と、libpq の
@@ -453,7 +438,6 @@ impl ConnectOptions {
     /// `application_name` / `connect_timeout` (秒) / `sslmode` /
     /// `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` または `1`) /
     /// `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` または `TLSv1.3`) /
-    /// `allow_insecure_remote` (`true` または `false`) /
     /// `keepalives` (0 は無効、それ以外は有効) / `keepalives_idle` (秒) /
     /// `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。
     /// キープアライブの調整値と `tcp_user_timeout` の 0 は OS の既定値を表す。
@@ -556,11 +540,6 @@ impl ConnectOptions {
                 self.connect_timeout = Duration::from_secs(seconds);
             }
             "sslmode" => self.ssl_mode = SslMode::from_str(&value)?,
-            "allow_insecure_remote" => {
-                self.allow_insecure_remote = value
-                    .parse()
-                    .map_err(|_| Error::interface("allow_insecure_remote must be true or false"))?
-            }
             "sslrootcert" => self.ssl_ca = Some(value),
             "sslcert" => self.ssl_cert = Some(value),
             "sslkey" => self.ssl_key = Some(value),
@@ -869,8 +848,11 @@ fn hex_value(b: u8) -> Option<u8> {
 /// TLS を使うモードでは、接続に失敗しても平文には切り替えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
-    /// TLS を使用しない。通常は Unix ドメインソケット、`localhost` またはループバック IP に限る。
-    /// ローカル以外の開発環境では `ConnectOptions::allow_insecure_remote` も明示する。
+    /// TLS を使用せず平文で接続する。
+    ///
+    /// 通常は Unix ドメインソケット、`localhost` またはループバック IP で使う。
+    /// ローカル以外へ接続する場合、通信は暗号化されずサーバーの身元も検証されない。
+    /// ローカル以外への平文接続では [`Connection::connect`] が警告ログを出す。
     Disabled,
     /// TLS を必須とする。CA を明示した場合は信頼チェーンを検証する。接続先の名前は検証しない。
     Required,
@@ -1312,8 +1294,18 @@ impl Connection {
     /// 実際の TCP/TLS 接続および認証は呼び出し側が行う。
     /// 設定の組み合わせや起動パラメーターが不正な場合は、接続する前に
     /// `Error::InterfaceError` を返す。
+    /// `sslmode=disable` でローカル以外へ接続する設定の場合は警告ログを出す。
     pub fn connect(options: ConnectOptions) -> Result<Self> {
         options.validate()?;
+
+        if options.ssl_mode == SslMode::Disabled && !options.is_local_endpoint() {
+            // `sslmode=disable` は平文接続を明示する指定だが、別ホストへの平文接続は
+            // 通信内容と接続先の身元が保護されないため、気付けるように警告を出す。
+            tracing::warn!(
+                host = %options.host,
+                "Plaintext TCP connection to a non-local host is enabled; traffic and server identity are not protected"
+            );
+        }
 
         Ok(Self {
             packet_stream: PacketStream::new(options.max_message_size),
@@ -2883,9 +2875,9 @@ mod tests {
         }
     }
 
-    /// TLS の無効化は明示したローカル接続でのみ利用できる。
+    /// `sslmode=disable` はローカルでも別ホストでも明示指定で利用できる。
     #[test]
-    fn test_local_only_transport_policy() {
+    fn test_ssl_disable_transport_policy() {
         assert_eq!(ConnectOptions::default().ssl_mode, SslMode::VerifyFull);
         for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "/tmp"] {
             let options = ConnectOptions {
@@ -2905,8 +2897,8 @@ mod tests {
                 ..ConnectOptions::default()
             };
             assert!(
-                Connection::connect(options).is_err(),
-                "許可されない平文接続を受理しました"
+                Connection::connect(options).is_ok(),
+                "明示した別ホストへの平文接続を拒否しました"
             );
         }
         assert!(
@@ -2916,20 +2908,6 @@ mod tests {
             })
             .is_err(),
             "明示していない Unix ソケット接続を受理しました"
-        );
-        let remote = ConnectOptions::from_conninfo(
-            "host=192.0.2.1 sslmode=disable allow_insecure_remote=true",
-        )
-        .expect("リモート開発接続の設定を読めません");
-        assert!(
-            Connection::connect(remote).is_ok(),
-            "明示したリモート開発接続が拒否されました"
-        );
-        let conflicting = ConnectOptions::from_url("postgres://host?allow_insecure_remote=true")
-            .expect("URL の開発用フラグを読めません");
-        assert!(
-            Connection::connect(conflicting).is_err(),
-            "既定の TLS と互換性のない開発用フラグを受理しました"
         );
         for value in ["allow", "prefer"] {
             assert!(
@@ -2957,6 +2935,9 @@ mod tests {
         assert!(!error.to_string().contains("synthetic-password"));
         assert!(ConnectOptions::from_conninfo("channel_binding=require").is_err());
         assert!(ConnectOptions::from_url("postgres://host?require_auth=scram-sha-256").is_err());
+        // libpq にない独自キーも、接続文字列でも URL でも未対応のキーとして拒否する。
+        assert!(ConnectOptions::from_conninfo("allow_insecure_remote=true").is_err());
+        assert!(ConnectOptions::from_url("postgres://host?allow_insecure_remote=true").is_err());
         assert!(ConnectOptions::from_url("postgres://host?password=%x0").is_err());
     }
 

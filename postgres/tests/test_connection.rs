@@ -323,10 +323,9 @@ fn test_authentication_rejects_md5() {
 /// sslmode=disable のループバックと Unix ソケットの接続では、平文パスワードで認証を完了できる。
 #[test]
 fn test_authentication_allows_cleartext_only_for_local_development() {
-    // 外部ホストの平文接続を明示的に許可しても、そのサーバーへパスワードは送らない。
+    // 別ホストへの平文接続でも、そのサーバーへ平文のパスワードは送らない。
     let remote = start_plain_authentication_with(ConnectOptions {
         host: "container.example".to_string(),
-        allow_insecure_remote: true,
         ..options()
     });
     for mut conn in [start_verified_tls(options()), remote] {

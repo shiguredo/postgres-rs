@@ -9,7 +9,6 @@
 | MD5 パスワード認証 | 削除しました。PostgreSQL 本家でも非推奨です。ロールのパスワードを SCRAM-SHA-256 で設定し直し、`pg_hba.conf` を `scram-sha-256` に切り替えてください。設定名が `md5` でもサーバーが SCRAM を要求する場合は、実際に要求された方式で判定します。 |
 | ローカル開発接続以外での平文パスワード要求 | `AuthenticationCleartextPassword` への応答は、`sslmode=disable` を明示したローカル開発接続に限ります。TLS 接続や別ホストへの平文接続では拒否します。PAM / LDAP / RADIUS など同じプロトコル要求を使う方式は、この条件の外では利用できません。 |
 | TLS と平文の自動切り替え | `allow` と `prefer` は受け付けません。既定の `verify-full` と明示指定の `require`、`verify-ca` はすべて TLS が必須です。拒否や検証失敗から平文へ切り替えません。 |
-| 別ホストへの無条件の平文接続 | `sslmode=disable` だけで利用できるのは `localhost`、ループバック IP、Unix ドメインソケットです。`localhost` は名前解決を行わずループバックに接続します。別ホストの開発用コンテナーなどに接続する場合は `allow_insecure_remote=true` も明示します。通信は暗号化されず相手の身元も検証しないため、信頼できる開発ネットワークと開発専用のデータ・資格情報に限って使ってください。 |
 | 接続先の名前を検証しない経路での OAuth Bearer トークン送信 | OAuth は `verify-full` でのみ利用できます。`verify-ca` や `require`、ローカルの平文接続では送信しません。 |
 | TLS 1.2 より前のバージョン | `ssl_min_protocol_version` と `ssl_max_protocol_version` は `TLSv1.2` と `TLSv1.3` だけを受け付け、`TLSv1` と `TLSv1.1` はエラーにします。libpq の既定の最小も `TLSv1.2` です。 |
 | 上限を超える SCRAM の反復回数 | サーバー指定の計算負荷を制限するため、PBKDF2 は 600,000 回までとします。これを超える設定で作成された SCRAM ベリファイアは利用できません。 |
@@ -33,7 +32,7 @@
 | プロトコル 3.2、`min_protocol_version` と `max_protocol_version` | 常にプロトコル 3.0 で接続します。3.2 は PostgreSQL 18 以降でキャンセル要求の秘密鍵を長くした版です。PostgreSQL 19 の libpq も、版の交渉に対応しないサーバーや中継との互換のため、既定では 3.0 を使います (PostgreSQL 19 文書 §54.1.4 Protocol Versions)。 |
 | パラメーターと結果のバイナリ形式 | すべてテキスト形式 (PostgreSQL 19 文書 §54.1.3 Formats and Format Codes) でやり取りし、PostgreSQL のテキスト出力を解釈します。 |
 | Function Call (fast-path) | PostgreSQL 19 文書 §54.2.5 Function Call は、新しいコードでは避け、`SELECT function($1, ...)` を準備した文で置き換えることを勧めています。関数は SQL から呼んでください。 |
-| `hostaddr` | ホスト名と接続先の IP アドレスを別々に持つと、`sslmode=disable` で許すローカル接続の判定と、TLS で名前を検証する対象が分かれます。接続先は `host` だけで指定します。IP アドレスで接続する場合は `host` に IP アドレスを書きます。 |
+| `hostaddr` | ホスト名と接続先の IP アドレスを別々に持つと、平文パスワードの送信を許すローカル接続の判定と、TLS で名前を検証する対象が分かれます。接続先は `host` だけで指定します。IP アドレスで接続する場合は `host` に IP アドレスを書きます。 |
 | `require_auth` | 認証方式の制限は認証の状態遷移に関わるため、現時点では実装しません。この実装が応じる方式は、SCRAM-SHA-256、`verify-full` での OAUTHBEARER、ローカル開発接続での平文パスワード、サーバーによる認証の省略に限ります。 |
 | 証明書失効リスト (`sslcrl` / `sslcrldir`) | 既定の `verify-full` は OS の証明書検証を使い、そこには失効リストを渡せません。`sslrootcert` を明示した場合と検証の内容がずれるため、どちらでも失効リストは受け付けません。 |
 | 暗号化されたクライアント秘密鍵と `sslpassword` | 鍵のパスワードを接続設定に持たせません。暗号化していない鍵を、アクセス権を絞ったファイルに置いてください。鍵は PEM または DER の PKCS#8、PKCS#1 (RSA)、SEC1 (EC) を受け付けます。 |

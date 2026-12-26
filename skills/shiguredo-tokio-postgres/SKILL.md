@@ -9,7 +9,7 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 
 ## 特徴
 
-- **安全側の既定**: 既定は `sslmode=verify-full`。TLS に失敗しても平文に切り替えない。平文接続は `localhost`、ループバック IP、Unix ドメインソケットに限る
+- **安全側の既定**: 既定は `sslmode=verify-full`。TLS に失敗しても平文に切り替えない。平文接続は `sslmode=disable` を明示した場合だけ行い、ローカル以外への接続では警告ログを出す
 - **黙って無視しない**: 未対応の接続キーと効かない設定の組み合わせは接続前にエラーにする。対応しない OS での TCP の設定は、ソケットに設定する時点でエラーにする
 - **テキスト形式**: プロトコル 3.0 で、パラメーターと結果はすべてテキスト形式でやり取りする
 - **行の復号の前提を守る**: `client_encoding=UTF8` と `DateStyle=ISO` を起動時に固定し、変更を通知された接続はエラーにして閉じる
@@ -81,19 +81,19 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `keepalives_idle` / `keepalives_interval` | `None` | キープアライブの無通信時間と再送間隔 (1 秒以上の秒単位)。`None` は OS の既定値 |
 | `keepalives_count` | `None` | 切断と判断するまでの回数。`None` は OS の既定値 |
 | `tcp_user_timeout` | `None` | 送信データの確認応答を待つ上限 (1 ミリ秒以上)。Linux と Android のみ |
-| `allow_insecure_remote` | `false` | 開発用。`sslmode=disable` でローカル以外への平文接続を許す |
 | `oauth_token` | `None` | OAUTHBEARER で送るアクセストークン。`verify-full` でのみ使える |
 | `max_message_size` | 64 MiB | 受信を許す 1 メッセージの最大サイズ |
 | `statement_cache_capacity` | `128` | 自動準備する文のキャッシュの上限。`0` はキャッシュしない |
 | `max_notice_queue` | `1024` | 保持する NOTICE の上限。超えた場合は古いものから捨てる |
 | `max_notification_queue` | `4096` | 保持する非同期通知の上限。超えた場合は古いものから捨てる |
 
-接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒) / `allow_insecure_remote` (`true` / `false`)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`channel_binding`、`target_session_attrs`、`hostaddr` など) はエラーになる。
+接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`channel_binding`、`target_session_attrs`、`hostaddr` など) はエラーになる。
+
+`sslmode=disable` は平文接続を明示する指定。ローカル以外のホストへ接続すると、通信が暗号化されず接続先の身元も検証されない。接続時には警告ログを出す。
 
 `ConnectOptions::validate()` が拒否する主な組み合わせ (`Connection::connect`、`Pool::start`、`Pool::start_lazy` も接続前に同じ検証を行う):
 
 - Unix ドメインソケットで `sslmode=disable` 以外を指定する
-- `sslmode=disable` でローカル以外に接続する (`allow_insecure_remote=true` がない場合)
 - `sslmode=disable` と TLS の証明書の設定を一緒に指定する
 - `oauth_token` を `verify-full` 以外で使う
 - `sslmode=verify-ca` で `sslrootcert` を指定しない

@@ -188,7 +188,6 @@ URL ではクエリ文字列に同じキーを指定します。未対応のキ�
 | `keepalives_idle` / `keepalives_interval` | キープアライブの無通信時間と再送間隔 (秒)。`0` は OS の既定値 |
 | `keepalives_count` | 切断と判断するまでに失ってよいキープアライブの数。`0` は OS の既定値 |
 | `tcp_user_timeout` | 送信データの確認応答を待つ上限 (ミリ秒)。`0` は OS の既定値。Linux と Android のみ |
-| `allow_insecure_remote` | 開発用。`sslmode=disable` でローカル以外への平文接続を許す (`true` / `false`) |
 
 ### プリペアドステートメント
 
@@ -497,7 +496,9 @@ async fn main() {
 | `verify-full` (既定) | 証明書の信頼チェーンと接続先の名前を検証する。`sslrootcert` がなければ OS の証明書ストアを使う (`sslrootcert=system` と同じ) |
 | `verify-ca` | 信頼チェーンだけを検証する。`sslrootcert` に CA のファイルを指定する必要がある。OS の証明書ストアは使えない |
 | `require` | TLS を必須とする。`sslrootcert` を指定した場合だけ信頼チェーンを検証する |
-| `disable` | 平文で接続する。`localhost`、ループバック IP、Unix ドメインソケットに限る |
+| `disable` | 平文で接続する。通信は暗号化されず、接続先の身元も検証しない |
+
+`sslmode=disable` は平文接続を明示する指定です。ローカル以外のホストへ接続する場合は、信頼できる開発用ネットワークと開発専用の資格情報に限って使ってください。ローカル以外への平文接続では、接続時に警告ログを出します。
 
 - TLS の接続に失敗しても、平文には切り替えません
 - 秘密鍵は PEM または DER の PKCS#8、PKCS#1 (RSA)、SEC1 (EC) を受け付けます。暗号化された鍵には対応しません
