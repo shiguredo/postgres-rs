@@ -14,6 +14,9 @@ use crate::protocol::{
 /// SASL 認証で使用するメカニズム名。
 const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
+/// TLS のチャネルバインディングを使う SCRAM 認証のメカニズム名。
+const SCRAM_SHA_256_PLUS: &str = "SCRAM-SHA-256-PLUS";
+
 /// OAuth 認証で使用する SASL メカニズム名 (RFC 7628)。
 const OAUTHBEARER: &str = "OAUTHBEARER";
 
@@ -264,6 +267,16 @@ impl Connection {
                     && !self.secure
                     && self.options.is_local_endpoint() =>
             {
+                if self.options.channel_binding == crate::connection::ChannelBinding::Require {
+                    return Err(Error::not_supported(
+                        "channel_binding=require needs SCRAM-SHA-256-PLUS authentication",
+                    ));
+                }
+                if !self.options.require_auth.allows_password() {
+                    return Err(Error::operational(
+                        "Authentication method requirement failed: password authentication is not allowed",
+                    ));
+                }
                 // PostgreSQL 19 文書 §54.7 の AuthenticationCleartextPassword には
                 // 方式コード以外のペイロードがない。将来の仕様変更時はこの検査を見直す。
                 if !request.data.is_empty() {
@@ -293,6 +306,33 @@ impl Connection {
             ) => {
                 if !request.data.is_empty() {
                     return Err(Error::internal("Unexpected payload in AuthenticationOk"));
+                }
+                if phase == AuthPhase::Initial
+                    && self.options.channel_binding == crate::connection::ChannelBinding::Require
+                {
+                    return Err(Error::not_supported(
+                        "channel_binding=require needs SCRAM-SHA-256-PLUS authentication",
+                    ));
+                }
+                if phase == AuthPhase::ScramVerified
+                    && self.options.channel_binding == crate::connection::ChannelBinding::Require
+                    && !self.channel_binding_active
+                {
+                    return Err(Error::operational(
+                        "Authentication method requirement failed: channel binding was not used",
+                    ));
+                }
+                let allowed = match phase {
+                    AuthPhase::Initial => self.options.require_auth.allows_none(),
+                    AuthPhase::CleartextSent => self.options.require_auth.allows_password(),
+                    AuthPhase::Oauth => self.options.require_auth.allows_oauth(),
+                    AuthPhase::ScramVerified => self.options.require_auth.allows_scram_sha256(),
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(Error::operational(
+                        "Authentication method requirement failed: server authentication method is not allowed",
+                    ));
                 }
                 self.auth_phase = AuthPhase::Authenticated {
                     secret_sent: matches!(phase, AuthPhase::CleartextSent | AuthPhase::Oauth),
@@ -374,9 +414,28 @@ impl Connection {
 
     /// サーバーの SASL リストからメカニズムを選択し初期応答を送る。
     fn start_sasl(&mut self, data: &[u8]) -> Result<AuthState> {
-        let (scram_offered, oauth_offered) = parse_sasl_mechanisms(data)?;
+        let (scram_plus_offered, scram_offered, oauth_offered) = parse_sasl_mechanisms(data)?;
+        let channel_binding = self.options.channel_binding;
+        let channel_binding_required =
+            channel_binding == crate::connection::ChannelBinding::Require;
+        if channel_binding_required
+            && (!self.secure || self.channel_binding_data.is_none() || !scram_plus_offered)
+        {
+            return Err(Error::not_supported(
+                "channel_binding=require needs TLS and SCRAM-SHA-256-PLUS",
+            ));
+        }
+        let use_channel_binding = channel_binding != crate::connection::ChannelBinding::Disable
+            && self.secure
+            && self.channel_binding_data.is_some()
+            && scram_plus_offered;
+        let allow_oauth = self.options.require_auth.allows_oauth() && !channel_binding_required;
+        let allow_scram = self.options.require_auth.allows_scram_sha256();
+        self.channel_binding_active = false;
+
         if let Some(token) = &self.options.oauth_token
             && oauth_offered
+            && allow_oauth
         {
             // RFC 7628 §3 は OAUTHBEARER のトークン送信に TLS を要求する。
             // Sans I/O 層では I/O 側の TLS 検証完了通知を信頼し、平文へ降格しない。
@@ -389,22 +448,41 @@ impl Connection {
             let message = crate::protocol::sasl_initial_response(OAUTHBEARER, initial.as_bytes());
             self.packet_stream.write_message(&message);
             self.auth_phase = AuthPhase::Oauth;
-        } else if scram_offered {
+        } else if allow_scram && (scram_offered || use_channel_binding) {
             self.require_password()?;
-            let scram = ScramClient::new()?;
+            let (mechanism, scram) = if use_channel_binding {
+                (
+                    SCRAM_SHA_256_PLUS,
+                    ScramClient::new_with_channel_binding(
+                        self.channel_binding_data
+                            .clone()
+                            .expect("channel binding data was checked"),
+                    )?,
+                )
+            } else if self.secure && channel_binding != crate::connection::ChannelBinding::Disable {
+                (SCRAM_SHA_256, ScramClient::new_tls()?)
+            } else {
+                (SCRAM_SHA_256, ScramClient::new()?)
+            };
             let client_first = scram.client_first_message();
             let message =
-                crate::protocol::sasl_initial_response(SCRAM_SHA_256, client_first.as_bytes());
+                crate::protocol::sasl_initial_response(mechanism, client_first.as_bytes());
             self.packet_stream.write_message(&message);
             self.scram = Some(scram);
+            self.channel_binding_active = use_channel_binding;
             self.auth_phase = AuthPhase::ScramContinue;
         } else if oauth_offered {
+            if self.options.oauth_token.is_some() {
+                return Err(Error::operational(
+                    "Authentication method requirement failed: OAuth authentication is not allowed",
+                ));
+            }
             return Err(Error::not_supported(
                 "The server requires OAuth authentication but no OAuth token is configured",
             ));
         } else {
             return Err(Error::not_supported(
-                "No supported SASL mechanism offered by the server",
+                "No supported SASL mechanism allowed by the server and require_auth",
             ));
         }
         Ok(AuthState::Send)
@@ -414,10 +492,11 @@ impl Connection {
 /// PostgreSQL 19 文書 §54.7 の AuthenticationSASL に従い、空文字列終端まで検証する。
 ///
 /// SASL メカニズム名の文字は RFC 4422 §3.1 に従う。将来の拡張は有効な名前なら無視する。
-fn parse_sasl_mechanisms(data: &[u8]) -> Result<(bool, bool)> {
+fn parse_sasl_mechanisms(data: &[u8]) -> Result<(bool, bool, bool)> {
     let Some(data) = data.strip_suffix(b"\0\0") else {
         return Err(Error::internal("Invalid SASL mechanism list terminator"));
     };
+    let mut scram_plus = false;
     let mut scram = false;
     let mut oauth = false;
     for mechanism in data.split(|&byte| byte == 0) {
@@ -429,9 +508,10 @@ fn parse_sasl_mechanisms(data: &[u8]) -> Result<(bool, bool)> {
             return Err(Error::internal("Invalid SASL mechanism name"));
         }
         scram |= mechanism == SCRAM_SHA_256.as_bytes();
+        scram_plus |= mechanism == SCRAM_SHA_256_PLUS.as_bytes();
         oauth |= mechanism == OAUTHBEARER.as_bytes();
     }
-    Ok((scram, oauth))
+    Ok((scram_plus, scram, oauth))
 }
 
 /// RFC 7628 §3.1 に沿って OAUTHBEARER の初期応答を組み立てる。

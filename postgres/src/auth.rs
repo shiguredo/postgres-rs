@@ -39,6 +39,8 @@ const SCRAM_SERVER_KEY_LABEL: &[u8] = b"Server Key";
 pub struct ScramClient {
     client_nonce: String,
     client_first_bare: String,
+    gs2_header: Vec<u8>,
+    channel_binding_data: Option<Vec<u8>>,
     server_signature: Option<[u8; 32]>,
 }
 
@@ -57,14 +59,50 @@ impl ScramClient {
     /// nonce は PostgreSQL の libpq と同じく 18 バイトの乱数を
     /// base64 エンコードしたものを使う。
     pub fn new() -> Result<Self> {
+        Self::new_inner(false, None)
+    }
+
+    /// TLS 接続でチャネルバインディングを使わずに SCRAM クライアントを作成する。
+    ///
+    /// GS2 ヘッダーはクライアントが TLS を使っているがチャネルバインディングを
+    /// 使わないことを示す `y,,` になる。サーバーが PLUS を提供しない場合に使う。
+    pub fn new_tls() -> Result<Self> {
+        Self::new_inner(true, None)
+    }
+
+    /// TLS のサーバー証明書ハッシュを使う SCRAM-SHA-256-PLUS クライアントを作成する。
+    ///
+    /// `channel_binding_data` は RFC 5929 の `tls-server-end-point` に従って
+    /// 計算したサーバー証明書のハッシュである。空の値は受け付けない。
+    pub fn new_with_channel_binding(channel_binding_data: Vec<u8>) -> Result<Self> {
+        if channel_binding_data.is_empty() {
+            return Err(Error::interface("Channel binding data must not be empty"));
+        }
+        Self::new_inner(true, Some(channel_binding_data))
+    }
+
+    fn new_inner(has_tls: bool, channel_binding_data: Option<Vec<u8>>) -> Result<Self> {
         let mut raw_nonce = [0u8; 18];
         rand::fill(&mut raw_nonce)
             .map_err(|_| Error::internal("Failed to generate SCRAM client nonce".to_string()))?;
         let client_nonce = Base64::encode_string(&raw_nonce);
         let client_first_bare = format!("n=,r={}", client_nonce);
+        let gs2_header = if channel_binding_data.is_some() {
+            // RFC 5929 §4 / RFC 5802 §6 の GS2 ヘッダー。PLUS ではバインドする
+            // チャネル種別を明示する。
+            b"p=tls-server-end-point,,".to_vec()
+        } else if has_tls {
+            // TLS を使っているがバインディングは使わない。サーバーが PLUS を
+            // 提供しなかった場合に、クライアントがバインディングを認識していることを示す。
+            b"y,,".to_vec()
+        } else {
+            b"n,,".to_vec()
+        };
         Ok(Self {
             client_nonce,
             client_first_bare,
+            gs2_header,
+            channel_binding_data,
             server_signature: None,
         })
     }
@@ -73,7 +111,10 @@ impl ScramClient {
     ///
     /// SASL 初期応答として送信する。
     pub fn client_first_message(&self) -> String {
-        format!("n,,{}", self.client_first_bare)
+        let mut message =
+            String::from_utf8(self.gs2_header.clone()).expect("GS2 header must be ASCII");
+        message.push_str(&self.client_first_bare);
+        message
     }
 
     /// サーバー最初のメッセージを処理して、クライアント最終メッセージを返す。
@@ -105,7 +146,17 @@ impl ScramClient {
         let client_key = hmac_sha256(&salted_password, SCRAM_CLIENT_KEY_LABEL);
         let stored_key = sha256(&client_key);
 
-        let client_final_without_proof = format!("c=biws,r={}", nonce);
+        // RFC 5802 §6 の c= 属性は GS2 ヘッダーと、PLUS の場合はチャネルバインディング
+        // データを連結したものを base64 エンコードする。PLUS でなければ GS2 ヘッダーだけになる。
+        let mut channel_binding_input = self.gs2_header.clone();
+        if let Some(data) = &self.channel_binding_data {
+            channel_binding_input.extend_from_slice(data);
+        }
+        let client_final_without_proof = format!(
+            "c={},r={}",
+            Base64::encode_string(&channel_binding_input),
+            nonce
+        );
         let auth_message = format!(
             "{},{},{}",
             self.client_first_bare, server_first, client_final_without_proof
@@ -301,6 +352,8 @@ mod tests {
         let mut scram = ScramClient {
             client_nonce: client_nonce.to_string(),
             client_first_bare,
+            gs2_header: b"n,,".to_vec(),
+            channel_binding_data: None,
             server_signature: None,
         };
         let client_final = scram

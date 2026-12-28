@@ -14,6 +14,7 @@ mod lifecycle;
 #[path = "test_connection/request_gate.rs"]
 mod request_gate;
 
+use base64ct::{Base64, Encoding};
 use helpers::{
     ScramServer, authentication_cleartext, authentication_md5, authentication_ok,
     authentication_sasl, authentication_sasl_continue, authentication_sasl_final, backend_key_data,
@@ -22,7 +23,9 @@ use helpers::{
     row_description, row_description_with_format,
 };
 use shiguredo_postgres::connection::result::QueryResult;
-use shiguredo_postgres::connection::{AuthState, ConnectOptions, Connection, SslMode};
+use shiguredo_postgres::connection::{
+    AuthState, ChannelBinding, ConnectOptions, Connection, RequireAuth, SslMode,
+};
 use shiguredo_postgres::constants::{auth, backend, frontend, oid, transaction_status};
 use shiguredo_postgres::converters::Value;
 use shiguredo_postgres::error::Error;
@@ -274,7 +277,15 @@ fn test_authentication_empty_user() {
 }
 
 /// SSLRequest に対する応答と、I/O 層からの TLS 検証完了イベントを処理する。
-fn start_verified_tls(mut options: ConnectOptions) -> Connection {
+fn start_verified_tls(options: ConnectOptions) -> Connection {
+    start_verified_tls_with_binding(options, None)
+}
+
+/// 検証済み TLS と、指定したチャネルバインディングデータで認証を開始する。
+fn start_verified_tls_with_binding(
+    mut options: ConnectOptions,
+    channel_binding_data: Option<Vec<u8>>,
+) -> Connection {
     options.ssl_mode = SslMode::VerifyFull;
     let mut conn = Connection::connect(options).expect("接続を作成できません");
     assert_eq!(
@@ -291,6 +302,7 @@ fn start_verified_tls(mut options: ConnectOptions) -> Connection {
         AuthState::Send
     );
     conn.set_secure(true);
+    conn.set_channel_binding_data(channel_binding_data);
     assert_eq!(
         conn.request_authentication_send_startup()
             .expect("StartupMessage を構築できませんでした"),
@@ -763,6 +775,281 @@ fn test_authentication_sasl_unsupported_mechanism() {
         conn.request_authentication_continue(),
         Err(Error::NotSupportedError { .. })
     ));
+}
+
+/// require_auth が認証を省略したサーバーを拒否することを確認する。
+#[test]
+fn test_require_auth_rejects_unauthenticated_server() {
+    let options = ConnectOptions {
+        require_auth: RequireAuth::parse("scram-sha-256").expect("認証要件を解析できません"),
+        ..options()
+    };
+    let mut conn = start_plain_authentication_with(options);
+    conn.feed_bytes(&authentication_ok())
+        .expect("認証成功を供給できませんでした");
+    let error = conn
+        .request_authentication_continue()
+        .expect_err("認証を省略したサーバーを受理しました");
+    assert!(
+        matches!(error, Error::OperationalError(_)),
+        "認証要件のエラーではありません: {error:?}"
+    );
+    assert!(!conn.is_open(), "拒否した接続が開いたままです");
+}
+
+/// require_auth=none なら認証を省略したサーバーを受け入れることを確認する。
+#[test]
+fn test_require_auth_allows_none() {
+    let options = ConnectOptions {
+        require_auth: RequireAuth::parse("none").expect("認証要件を解析できません"),
+        ..options()
+    };
+    let mut conn = start_plain_authentication_with(options);
+    conn.feed_bytes(&authentication_ok())
+        .expect("認証成功を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("認証を省略したサーバーを拒否しました"),
+        AuthState::NeedRead
+    );
+    conn.feed_bytes(&ready_for_query(transaction_status::IDLE))
+        .expect("ReadyForQuery を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("起動を完了できませんでした"),
+        AuthState::Success
+    );
+}
+
+/// require_auth が許可しない平文パスワード要求へ応答しないことを確認する。
+#[test]
+fn test_require_auth_rejects_cleartext() {
+    let options = ConnectOptions {
+        require_auth: RequireAuth::parse("scram-sha-256").expect("認証要件を解析できません"),
+        ..options()
+    };
+    let mut conn = start_plain_authentication_with(options);
+    conn.feed_bytes(&authentication_cleartext())
+        .expect("平文パスワード要求を供給できませんでした");
+    let error = conn
+        .request_authentication_continue()
+        .expect_err("許可しない平文パスワード要求を受理しました");
+    assert!(
+        matches!(error, Error::OperationalError(_)),
+        "認証要件のエラーではありません: {error:?}"
+    );
+    assert!(
+        conn.pop_send_queue().is_none(),
+        "拒否した認証要求へ応答しました"
+    );
+}
+
+/// require_auth が許可した SCRAM を OAuth より優先して選ぶことを確認する。
+#[test]
+fn test_require_auth_selects_allowed_sasl_mechanism() {
+    let options = ConnectOptions {
+        oauth_token: Some("token-placeholder".to_string()),
+        require_auth: RequireAuth::parse("scram-sha-256").expect("認証要件を解析できません"),
+        ..options()
+    };
+    let mut conn = start_verified_tls(options);
+    conn.feed_bytes(&authentication_sasl(&["OAUTHBEARER", "SCRAM-SHA-256"]))
+        .expect("SASL の認証要求を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("SCRAM-SHA-256 を開始できませんでした"),
+        AuthState::Send
+    );
+    let (_, payload) = pop_client_message(&mut conn);
+    assert!(
+        payload.starts_with(b"SCRAM-SHA-256\0"),
+        "require_auth が許可した認証方式を選んでいません"
+    );
+}
+
+/// SCRAM-SHA-256-PLUS を選び、c= 属性に TLS 証明書ハッシュを含めることを確認する。
+#[test]
+fn test_channel_binding_plus_authentication() {
+    let options = ConnectOptions {
+        channel_binding: ChannelBinding::Require,
+        ..options()
+    };
+    let binding_data = vec![0xAB; 32];
+    let mut conn = start_verified_tls_with_binding(options, Some(binding_data.clone()));
+    conn.feed_bytes(&authentication_sasl(&[
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-256-PLUS",
+    ]))
+    .expect("SASL の認証要求を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("SCRAM-SHA-256-PLUS を開始できませんでした"),
+        AuthState::Send
+    );
+    let (message_type, payload) = pop_client_message(&mut conn);
+    assert_eq!(message_type, frontend::PASSWORD);
+    let mechanism_end = payload
+        .iter()
+        .position(|&byte| byte == 0)
+        .expect("メカニズム名の終端がありません");
+    assert_eq!(&payload[..mechanism_end], b"SCRAM-SHA-256-PLUS");
+    let response_len = i32::from_be_bytes([
+        payload[mechanism_end + 1],
+        payload[mechanism_end + 2],
+        payload[mechanism_end + 3],
+        payload[mechanism_end + 4],
+    ]) as usize;
+    let client_first =
+        std::str::from_utf8(&payload[mechanism_end + 5..mechanism_end + 5 + response_len])
+            .expect("クライアント最初のメッセージを UTF-8 として解釈できません");
+    assert!(
+        client_first.starts_with("p=tls-server-end-point,,"),
+        "PLUS の GS2 ヘッダーが一致しません: {client_first}"
+    );
+
+    let server = ScramServer::new();
+    let server_first = server.server_first(client_first);
+    conn.feed_bytes(&authentication_sasl_continue(server_first.as_bytes()))
+        .expect("サーバー最初のメッセージを供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("SCRAM のクライアント最終メッセージを作成できませんでした"),
+        AuthState::Send
+    );
+    let (message_type, payload) = pop_client_message(&mut conn);
+    assert_eq!(message_type, frontend::PASSWORD);
+    let client_final = std::str::from_utf8(&payload)
+        .expect("クライアント最終メッセージを UTF-8 として解釈できません");
+    let mut channel_binding_input = b"p=tls-server-end-point,,".to_vec();
+    channel_binding_input.extend_from_slice(&binding_data);
+    let expected_prefix = format!("c={},r=", Base64::encode_string(&channel_binding_input));
+    assert!(
+        client_final.starts_with(&expected_prefix),
+        "c= 属性にチャネルバインディングデータが含まれていません: {client_final}"
+    );
+}
+
+/// channel_binding=require が TLS 証明書ハッシュのない接続を拒否することを確認する。
+#[test]
+fn test_channel_binding_require_rejects_missing_data() {
+    let options = ConnectOptions {
+        channel_binding: ChannelBinding::Require,
+        ..options()
+    };
+    let mut conn = start_verified_tls_with_binding(options, None);
+    conn.feed_bytes(&authentication_sasl(&[
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-256-PLUS",
+    ]))
+    .expect("SASL の認証要求を供給できませんでした");
+    let error = conn
+        .request_authentication_continue()
+        .expect_err("チャネルバインディングデータなしで PLUS を開始しました");
+    assert!(
+        matches!(error, Error::NotSupportedError(_)),
+        "未サポートエラーではありません: {error:?}"
+    );
+}
+
+/// channel_binding=disable は PLUS が提示されても通常の SCRAM を選ぶことを確認する。
+#[test]
+fn test_channel_binding_disable_uses_scram() {
+    let options = ConnectOptions {
+        channel_binding: ChannelBinding::Disable,
+        ..options()
+    };
+    let mut conn = start_verified_tls_with_binding(options, Some(vec![0xAB; 32]));
+    conn.feed_bytes(&authentication_sasl(&[
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-256-PLUS",
+    ]))
+    .expect("SASL の認証要求を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("SCRAM-SHA-256 を開始できませんでした"),
+        AuthState::Send
+    );
+    let (_, payload) = pop_client_message(&mut conn);
+    assert!(
+        payload.starts_with(b"SCRAM-SHA-256\0"),
+        "無効化したチャネルバインディングを選びました"
+    );
+}
+
+/// channel_binding=prefer はデータがなければ通常の SCRAM へフォールバックすることを確認する。
+#[test]
+fn test_channel_binding_prefer_falls_back_to_scram() {
+    let mut conn = start_verified_tls_with_binding(options(), None);
+    conn.feed_bytes(&authentication_sasl(&[
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-256-PLUS",
+    ]))
+    .expect("SASL の認証要求を供給できませんでした");
+    assert_eq!(
+        conn.request_authentication_continue()
+            .expect("SCRAM-SHA-256 を開始できませんでした"),
+        AuthState::Send
+    );
+    let (_, payload) = pop_client_message(&mut conn);
+    assert!(
+        payload.starts_with(b"SCRAM-SHA-256\0"),
+        "フォールバック時に SCRAM-SHA-256-PLUS を選びました"
+    );
+    let mechanism_end = payload
+        .iter()
+        .position(|&byte| byte == 0)
+        .expect("メカニズム名の終端がありません");
+    let response_len = i32::from_be_bytes([
+        payload[mechanism_end + 1],
+        payload[mechanism_end + 2],
+        payload[mechanism_end + 3],
+        payload[mechanism_end + 4],
+    ]) as usize;
+    let client_first =
+        std::str::from_utf8(&payload[mechanism_end + 5..mechanism_end + 5 + response_len])
+            .expect("クライアント最初のメッセージを UTF-8 として解釈できません");
+    assert!(
+        client_first.starts_with("y,,"),
+        "TLS 接続のフォールバックで y,, を使っていません: {client_first}"
+    );
+}
+
+/// channel_binding=require は PLUS を提示しないサーバーを拒否することを確認する。
+#[test]
+fn test_channel_binding_require_rejects_without_plus() {
+    let options = ConnectOptions {
+        channel_binding: ChannelBinding::Require,
+        ..options()
+    };
+    let mut conn = start_verified_tls_with_binding(options, Some(vec![0xAB; 32]));
+    conn.feed_bytes(&authentication_sasl(&["SCRAM-SHA-256"]))
+        .expect("SASL の認証要求を供給できませんでした");
+    let error = conn
+        .request_authentication_continue()
+        .expect_err("PLUS なしで channel_binding=require を開始しました");
+    assert!(
+        matches!(error, Error::NotSupportedError(_)),
+        "未サポートエラーではありません: {error:?}"
+    );
+}
+
+/// channel_binding=require が認証を省略したサーバーを拒否することを確認する。
+#[test]
+fn test_channel_binding_require_rejects_unauthenticated_server() {
+    let options = ConnectOptions {
+        channel_binding: ChannelBinding::Require,
+        ..options()
+    };
+    let mut conn = start_verified_tls_with_binding(options, Some(vec![0xAB; 32]));
+    conn.feed_bytes(&authentication_ok())
+        .expect("認証成功を供給できませんでした");
+    let error = conn
+        .request_authentication_continue()
+        .expect_err("認証を省略したサーバーで channel_binding=require を受理しました");
+    assert!(
+        matches!(error, Error::NotSupportedError(_)),
+        "未サポートエラーではありません: {error:?}"
+    );
 }
 
 fn start_oauth_authentication() -> Connection {

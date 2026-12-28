@@ -14,6 +14,7 @@
 #[path = "helpers/helpers.rs"]
 mod helpers;
 
+use shiguredo_tokio_postgres::batch::Batch;
 use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 use shiguredo_tokio_postgres::constants::transaction_status;
 use shiguredo_tokio_postgres::converters::Value;
@@ -3197,4 +3198,479 @@ async fn test_zero_timeout_does_not_discard_idle_connection() {
     );
     assert_eq!(stat.idle, 1, "アイドル接続が失われました");
     pool.close().await.expect("プールの停止に失敗しました");
+}
+
+mod convenience {
+    use super::*;
+
+    /// プールのクエリ系メソッドが結果を返し、接続を返却することを確認する。
+    ///
+    /// 成功する取得・サーバーエラーになる取得・行数検査で失敗する取得を混在させ、
+    /// いずれも接続が破棄されずに同じ接続で次の操作を行えることを統計で検証する。
+    #[tokio::test]
+    async fn test_pool_query_methods() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 返却直後に接続がアイドルへ戻ることを決定的に確かめるため、
+                // 後始末をしない Fast を使う。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        pool.ping().await.expect("ping に失敗しました");
+
+        // 同じ接続で使い続けられる一時テーブルを準備する。
+        let mut create = Batch::new();
+        create.append(
+            "CREATE TEMP TABLE pool_query_items (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                quantity INTEGER NOT NULL
+            )",
+            &[],
+        );
+        let results = pool
+            .batch_execute(create)
+            .await
+            .expect("一時テーブルの作成に失敗しました");
+        assert_eq!(results.len(), 1, "結果の数が一致しません");
+        assert!(results[0].is_ok(), "一時テーブルの作成に失敗しました");
+
+        // execute は影響行数を返す。
+        let inserted = pool
+            .execute(
+                "INSERT INTO pool_query_items (name, quantity) VALUES ($1, $2)",
+                &[Value::Text("apple".to_string()), Value::Int4(5)],
+            )
+            .await
+            .expect("INSERT の実行に失敗しました");
+        assert_eq!(inserted, 1, "INSERT の影響行数が一致しません");
+        let inserted = pool
+            .execute(
+                "INSERT INTO pool_query_items (name, quantity) VALUES ($1, $2)",
+                &[Value::Text("banana".to_string()), Value::Int4(3)],
+            )
+            .await
+            .expect("INSERT の実行に失敗しました");
+        assert_eq!(inserted, 1, "INSERT の影響行数が一致しません");
+
+        // サーバーエラーになっても接続は再利用でき、次の操作を続けられる。
+        let error = pool
+            .execute(
+                "INSERT INTO pool_missing_table (value) VALUES ($1)",
+                &[Value::Int4(1)],
+            )
+            .await;
+        assert!(
+            error.is_err(),
+            "存在しないテーブルへの INSERT が成功しました"
+        );
+
+        // query_all はすべての行を返す。
+        let rows = pool
+            .query_all(
+                "SELECT name, quantity FROM pool_query_items ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("query_all に失敗しました");
+        assert_eq!(rows.len(), 2, "query_all の行数が一致しません");
+        assert_eq!(
+            rows[0].get::<String>(0).expect("name を取得できません"),
+            "apple",
+            "1 行目の name が一致しません"
+        );
+        assert_eq!(
+            rows[0].get::<i32>(1).expect("quantity を取得できません"),
+            5,
+            "1 行目の quantity が一致しません"
+        );
+        assert_eq!(
+            rows[1].get::<String>(0).expect("name を取得できません"),
+            "banana",
+            "2 行目の name が一致しません"
+        );
+
+        // query_one はちょうど 1 行のときだけ成功する。
+        let row = pool
+            .query_one(
+                "SELECT name, quantity FROM pool_query_items WHERE name = $1",
+                &[Value::Text("apple".to_string())],
+            )
+            .await
+            .expect("query_one に失敗しました");
+        assert_eq!(
+            row.get::<String>(0).expect("name を取得できません"),
+            "apple",
+            "query_one の name が一致しません"
+        );
+        assert_eq!(
+            row.get::<i32>(1).expect("quantity を取得できません"),
+            5,
+            "query_one の quantity が一致しません"
+        );
+        let error = pool
+            .query_one(
+                "SELECT id FROM pool_query_items WHERE name = $1",
+                &[Value::Text("missing".to_string())],
+            )
+            .await;
+        assert!(error.is_err(), "0 行の query_one が成功しました");
+        let error = pool.query_one("SELECT id FROM pool_query_items", &[]).await;
+        assert!(error.is_err(), "2 行の query_one が成功しました");
+
+        // query_opt は 0 行なら None、1 行なら Some を返し、2 行以上はエラーにする。
+        let row = pool
+            .query_opt(
+                "SELECT id FROM pool_query_items WHERE name = $1",
+                &[Value::Text("missing".to_string())],
+            )
+            .await
+            .expect("query_opt に失敗しました");
+        assert!(row.is_none(), "0 行の query_opt が Some を返しました");
+        let row = pool
+            .query_opt(
+                "SELECT name FROM pool_query_items WHERE name = $1",
+                &[Value::Text("banana".to_string())],
+            )
+            .await
+            .expect("query_opt に失敗しました")
+            .expect("1 行の query_opt が None を返しました");
+        assert_eq!(
+            row.get::<String>(0).expect("name を取得できません"),
+            "banana",
+            "query_opt の name が一致しません"
+        );
+        let error = pool.query_opt("SELECT id FROM pool_query_items", &[]).await;
+        assert!(error.is_err(), "2 行の query_opt が成功しました");
+
+        // エラーが続いた後も同じ接続で疎通できる。
+        pool.ping().await.expect("エラー後の ping に失敗しました");
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(stat.active, 0, "貸出中の接続が残っています");
+        assert_eq!(stat.idle, 1, "返却された接続がアイドルにありません");
+        assert_eq!(stat.total, 1, "接続数が一致しません");
+        assert_eq!(
+            stat.created_total, 1,
+            "クエリのエラーで接続が破棄されました"
+        );
+        assert_eq!(stat.closed_total, 0, "接続が破棄されました");
+        assert_eq!(
+            stat.acquired_total, 13,
+            "メソッドごとの貸出数が統計に反映されていません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// プールのバッチ・COPY メソッドが結果を返し、接続を返却することを確認する。
+    ///
+    /// バッチの途中エラーと不正な COPY データのエラーでも、接続が同期済みなら
+    /// 破棄されずに再利用されることを統計で検証する。
+    #[tokio::test]
+    async fn test_pool_batch_and_copy_methods() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 返却直後に接続がアイドルへ戻ることを決定的に確かめるため、
+                // 後始末をしない Fast を使う。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // batch_execute で一時テーブルを作り、複数ステートメントの結果を取得する。
+        let mut batch = Batch::new();
+        batch.append(
+            "CREATE TEMP TABLE pool_copy_items (id INTEGER NOT NULL, name TEXT NOT NULL)",
+            &[],
+        );
+        batch.append(
+            "INSERT INTO pool_copy_items (id, name) VALUES ($1, $2)",
+            &[Value::Int4(1), Value::Text("one".to_string())],
+        );
+        batch.append(
+            "INSERT INTO pool_copy_items (id, name) VALUES ($1, $2)",
+            &[Value::Int4(2), Value::Text("two".to_string())],
+        );
+        let results = pool
+            .batch_execute(batch)
+            .await
+            .expect("バッチの実行に失敗しました");
+        assert_eq!(results.len(), 3, "バッチの結果数が一致しません");
+        assert!(results[0].is_ok(), "一時テーブルの作成に失敗しました");
+        assert_eq!(
+            *results[1].as_ref().expect("2 件目の結果"),
+            1,
+            "2 件目の影響行数が一致しません"
+        );
+        assert_eq!(
+            *results[2].as_ref().expect("3 件目の結果"),
+            1,
+            "3 件目の影響行数が一致しません"
+        );
+
+        // copy_in は取り込んだ行数を返す。
+        let copied = pool
+            .copy_in(
+                "COPY pool_copy_items (id, name) FROM STDIN",
+                b"3\tthree\n4\tfour\n",
+            )
+            .await
+            .expect("copy_in に失敗しました");
+        assert_eq!(copied, 2, "copy_in の行数が一致しません");
+
+        // copy_out は全データを返す。行順を確定させるため ORDER BY を使う。
+        let data = pool
+            .copy_out("COPY (SELECT id, name FROM pool_copy_items ORDER BY id) TO STDOUT")
+            .await
+            .expect("copy_out に失敗しました");
+        assert_eq!(
+            String::from_utf8(data).expect("COPY のデータが UTF-8 ではありません"),
+            "1\tone\n2\ttwo\n3\tthree\n4\tfour\n",
+            "copy_out のデータが一致しません"
+        );
+
+        // バッチの途中でエラーになった場合、変更は取り消され、接続は再利用できる。
+        let mut batch = Batch::new();
+        batch.append(
+            "INSERT INTO pool_copy_items (id, name) VALUES ($1, $2)",
+            &[Value::Int4(5), Value::Text("five".to_string())],
+        );
+        batch.append("INSERT INTO pool_missing_table (value) VALUES (1)", &[]);
+        batch.append(
+            "INSERT INTO pool_copy_items (id, name) VALUES ($1, $2)",
+            &[Value::Int4(6), Value::Text("six".to_string())],
+        );
+        let results = pool
+            .batch_execute(batch)
+            .await
+            .expect("バッチの実行に失敗しました");
+        assert_eq!(results.len(), 3, "バッチの結果数が一致しません");
+        assert_eq!(
+            *results[0].as_ref().expect("1 件目の結果"),
+            1,
+            "1 件目の影響行数が一致しません"
+        );
+        assert!(
+            matches!(&results[1], Err(error) if error.code() == Some("42P01")),
+            "2 件目がテーブル不存在のエラーではありません"
+        );
+        assert!(results[2].is_err(), "エラー後の 3 件目が成功しました");
+        let row = pool
+            .query_one("SELECT COUNT(*) FROM pool_copy_items", &[])
+            .await
+            .expect("件数の取得に失敗しました");
+        assert_eq!(
+            row.get::<i64>(0).expect("件数を取得できません"),
+            4,
+            "エラーになったバッチの変更が取り消されていません"
+        );
+
+        // 不正なデータの copy_in はエラーになるが、接続は同期されて再利用できる。
+        let error = pool
+            .copy_in(
+                "COPY pool_copy_items (id, name) FROM STDIN",
+                b"not-an-integer\tfive\n",
+            )
+            .await;
+        assert!(error.is_err(), "不正なデータの copy_in が成功しました");
+        let row = pool
+            .query_one("SELECT COUNT(*) FROM pool_copy_items", &[])
+            .await
+            .expect("件数の取得に失敗しました");
+        assert_eq!(
+            row.get::<i64>(0).expect("件数を取得できません"),
+            4,
+            "失敗した copy_in の行が取り込まれています"
+        );
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(stat.active, 0, "貸出中の接続が残っています");
+        assert_eq!(stat.idle, 1, "返却された接続がアイドルにありません");
+        assert_eq!(stat.total, 1, "接続数が一致しません");
+        assert_eq!(
+            stat.created_total, 1,
+            "バッチや COPY のエラーで接続が破棄されました"
+        );
+        assert_eq!(stat.closed_total, 0, "接続が破棄されました");
+        assert_eq!(
+            stat.acquired_total, 7,
+            "メソッドごとの貸出数が統計に反映されていません"
+        );
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// ping に失敗した接続が再利用されず破棄されることを確認する。
+    ///
+    /// 唯一の接続を保持したまま ping を待機させ、保持中の接続のバックエンドを
+    /// 終了させてから返却する。待機中の ping は取得経路の生存確認を通らずに
+    /// その接続を受け取るため、ping 失敗時の破棄を確実に確かめられる。
+    #[tokio::test]
+    async fn test_pool_ping_failure_discards_connection() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 待機者への直接引き渡しを使い、アイドル時間による生存確認を避ける。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let held = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = held.backend_process_id();
+
+        // ping が取得待ちになるように、唯一の接続を保持したまま ping を起動する。
+        let ping = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.ping().await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = pool.stat().await.expect("統計の取得に失敗しました");
+            if stat.waiting == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ping の取得要求が待機しませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 保持中の接続のバックエンドを終了させる。返却すると待機中の ping へ渡る。
+        let mut observer = helpers::connect(&options).await;
+        observer
+            .query_one(
+                "SELECT pg_terminate_backend($1)",
+                &[Value::Int4(pid as i32)],
+            )
+            .await
+            .expect("バックエンドの終了に失敗しました");
+        helpers::wait_for_backend_exit(&mut observer, pid, Duration::from_secs(5)).await;
+        drop(held);
+
+        let result = ping.await.expect("ping タスクが失敗しました");
+        assert!(result.is_err(), "終了した接続に対する ping が成功しました");
+
+        // ping に失敗した接続は破棄され、新しい接続で次の ping が成功する。
+        pool.ping()
+            .await
+            .expect("ping 失敗後の新しい接続での ping に失敗しました");
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.ping_failed, 1,
+            "ping 失敗の破棄が計上されていません"
+        );
+        assert_eq!(stat.closed_total, 1, "破棄された接続が重複計上されました");
+        assert_eq!(
+            stat.created_total, 2,
+            "ping 失敗後に新しい接続が確立されていません"
+        );
+        assert_eq!(stat.active, 0, "貸出中の接続が残っています");
+        assert_eq!(stat.idle, 1, "新しい接続が返却されていません");
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
+
+    /// 中断された操作の接続が再利用されず、壊れた接続を返却しないことを確認する。
+    ///
+    /// 実行中のクエリをタスクごと中断すると、接続は応答待ちのまま Drop される。
+    /// プロトコル状態を確認できない接続として破棄され、次のクエリは新しい接続で
+    /// 成功することを統計で検証する。
+    #[tokio::test]
+    async fn test_pool_canceled_operation_discards_connection() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 返却直後に接続がアイドルへ戻ることを決定的に確かめるため、
+                // 後始末をしない Fast を使う。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // 実行中のクエリを観測できるよう、先に接続を 1 本確立して ID を控える。
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = lease.backend_process_id();
+        drop(lease);
+
+        let sql = "SELECT pg_sleep(30)";
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.query_all(sql, &[]).await }
+        });
+        // クエリがサーバーで実行されるまで待ってから中断する。
+        let mut observer = helpers::connect(&options).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if helpers::backend_is_running(&mut observer, pid, sql).await {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "クエリの開始を確認できませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        let join_error = task
+            .await
+            .expect_err("中断したクエリのタスクが正常終了しました");
+        assert!(
+            join_error.is_cancelled(),
+            "中断したクエリのタスクがキャンセルではありません"
+        );
+
+        // 中断した接続は破棄され、次のクエリは新しい接続で成功する。
+        let rows = pool
+            .query_all("SELECT 2::int4", &[])
+            .await
+            .expect("中断後のクエリに失敗しました");
+        assert_eq!(rows.len(), 1, "中断後のクエリの行数が一致しません");
+        assert_eq!(
+            rows[0].get::<i32>(0).expect("値を取得できません"),
+            2,
+            "中断後のクエリの値が一致しません"
+        );
+
+        let stat = pool.stat().await.expect("統計の取得に失敗しました");
+        assert_eq!(
+            stat.discarded.unsynchronized, 1,
+            "中断した接続の破棄が計上されていません"
+        );
+        assert_eq!(stat.closed_total, 1, "破棄された接続が重複計上されました");
+        assert_eq!(
+            stat.created_total, 2,
+            "中断後に新しい接続が確立されていません"
+        );
+        assert_eq!(stat.active, 0, "貸出中の接続が残っています");
+        assert_eq!(stat.idle, 1, "返却された接続がアイドルにありません");
+        pool.close().await.expect("プールの停止に失敗しました");
+    }
 }

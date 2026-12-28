@@ -42,6 +42,166 @@ const MAX_SERVER_PARAMETERS: usize = 256;
 /// `sslrootcert` に指定して OS 標準の証明書ストアを選ぶ値 (libpq と同じ)。
 pub const SYSTEM_ROOT_CERTIFICATES: &str = "system";
 
+/// SCRAM 認証で TLS のチャネルバインディングを使う方針。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelBinding {
+    /// チャネルバインディングを使わない。
+    Disable,
+    /// TLS 接続で SCRAM-SHA-256-PLUS が使える場合だけ使う。
+    #[default]
+    Prefer,
+    /// TLS 接続と SCRAM-SHA-256-PLUS を必須にする。
+    ///
+    /// TLS を使わない接続、サーバーが PLUS を提示しない接続、サーバー証明書の
+    /// ハッシュを計算できない接続では認証を失敗させる。
+    Require,
+}
+
+impl FromStr for ChannelBinding {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "disable" => Ok(Self::Disable),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            _ => Err(Error::interface(
+                "Unsupported channel_binding; use disable, prefer, or require",
+            )),
+        }
+    }
+}
+
+/// 認証方式の要件。
+///
+/// 空文字列は libpq と同じくすべての認証方式を許可する。
+/// 肯定指定は指定した方式のいずれかを要求し、否定指定 (`!password` など) は
+/// 指定した方式だけを禁止する。肯定指定と否定指定は混在できない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireAuth {
+    raw: String,
+    allowed: u8,
+}
+
+const AUTH_METHOD_PASSWORD: u8 = 1 << 0;
+const AUTH_METHOD_MD5: u8 = 1 << 1;
+const AUTH_METHOD_GSS: u8 = 1 << 2;
+const AUTH_METHOD_SSPI: u8 = 1 << 3;
+const AUTH_METHOD_SCRAM_SHA256: u8 = 1 << 4;
+const AUTH_METHOD_OAUTH: u8 = 1 << 5;
+const AUTH_METHOD_NONE: u8 = 1 << 6;
+const AUTH_METHOD_ALL: u8 = AUTH_METHOD_PASSWORD
+    | AUTH_METHOD_MD5
+    | AUTH_METHOD_GSS
+    | AUTH_METHOD_SSPI
+    | AUTH_METHOD_SCRAM_SHA256
+    | AUTH_METHOD_OAUTH
+    | AUTH_METHOD_NONE;
+
+impl Default for RequireAuth {
+    fn default() -> Self {
+        Self {
+            raw: String::new(),
+            allowed: AUTH_METHOD_ALL,
+        }
+    }
+}
+
+impl RequireAuth {
+    /// libpq の `require_auth` と同じ形式の認証方式要件を解析する。
+    ///
+    /// 空文字列はすべての方式を許可する。肯定指定はカンマ区切りの方式名を
+    /// いずれか 1 つ以上要求し、否定指定は各方式名の先頭に `!` を付ける。
+    /// `none` を許可すると、サーバーが認証を要求しない接続も許可する。
+    ///
+    /// libpq と同じ方式名を受け付けるが、この実装が実際に完了できる認証方式は
+    /// SCRAM-SHA-256、`verify-full` での OAUTHBEARER、ローカル開発接続での
+    /// 平文パスワード、認証省略だけである。これ以外の方式だけを要求する設定では
+    /// 接続は失敗する。
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut negated = None;
+        let mut allowed = 0;
+        let mut seen = 0;
+        for part in value.split(',') {
+            let part = part.trim();
+            let (name, is_negated) = match part.strip_prefix('!') {
+                Some(name) => (name, true),
+                None => (part, false),
+            };
+            if name.is_empty() {
+                return Err(Error::interface("Invalid require_auth method"));
+            }
+            match negated {
+                None => {
+                    negated = Some(is_negated);
+                    allowed = if is_negated { AUTH_METHOD_ALL } else { 0 };
+                }
+                Some(previous) if previous != is_negated => {
+                    return Err(Error::interface(
+                        "Negative and positive require_auth methods cannot be mixed",
+                    ));
+                }
+                Some(_) => {}
+            }
+            let bit = match name {
+                "password" => AUTH_METHOD_PASSWORD,
+                "md5" => AUTH_METHOD_MD5,
+                "gss" => AUTH_METHOD_GSS,
+                "sspi" => AUTH_METHOD_SSPI,
+                "scram-sha-256" => AUTH_METHOD_SCRAM_SHA256,
+                "oauth" => AUTH_METHOD_OAUTH,
+                "none" => AUTH_METHOD_NONE,
+                _ => return Err(Error::interface("Invalid require_auth method")),
+            };
+            if seen & bit != 0 {
+                return Err(Error::interface("Duplicate require_auth method"));
+            }
+            seen |= bit;
+            if is_negated {
+                allowed &= !bit;
+            } else {
+                allowed |= bit;
+            }
+        }
+        Ok(Self {
+            raw: value.to_string(),
+            allowed,
+        })
+    }
+
+    pub(crate) fn allows_password(&self) -> bool {
+        self.allowed & AUTH_METHOD_PASSWORD != 0
+    }
+
+    pub(crate) fn allows_scram_sha256(&self) -> bool {
+        self.allowed & AUTH_METHOD_SCRAM_SHA256 != 0
+    }
+
+    pub(crate) fn allows_oauth(&self) -> bool {
+        self.allowed & AUTH_METHOD_OAUTH != 0
+    }
+
+    pub(crate) fn allows_none(&self) -> bool {
+        self.allowed & AUTH_METHOD_NONE != 0
+    }
+
+    /// 解析元の文字列を返す。
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl FromStr for RequireAuth {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
 /// 接続オプション。
 #[derive(Clone)]
 pub struct ConnectOptions {
@@ -111,6 +271,17 @@ pub struct ConnectOptions {
     ///
     /// SNI のホスト名は暗号化されずに流れる。接続先が IP アドレスの場合は値によらず送らない。
     pub ssl_sni: bool,
+    /// SCRAM 認証で TLS のチャネルバインディングを使う方針。
+    ///
+    /// 既定は [`ChannelBinding::Prefer`] で、TLS 接続でサーバーが
+    /// `SCRAM-SHA-256-PLUS` を提示した場合だけ使う。
+    /// [`ChannelBinding::Require`] では TLS と PLUS を必須にし、OAuth 認証は使えない。
+    pub channel_binding: ChannelBinding,
+    /// サーバーに要求する認証方式。
+    ///
+    /// 空の [`RequireAuth::default`] は従来どおりすべての認証方式を許可する。
+    /// `scram-sha-256` を指定すると、サーバーが認証を省略した接続も拒否する。
+    pub require_auth: RequireAuth,
     /// OAuth のアクセストークン。
     ///
     /// サーバーが OAUTHBEARER メカニズムを提供している場合に使う。
@@ -160,6 +331,8 @@ impl std::fmt::Debug for ConnectOptions {
             .field("ssl_min_protocol_version", &self.ssl_min_protocol_version)
             .field("ssl_max_protocol_version", &self.ssl_max_protocol_version)
             .field("ssl_sni", &self.ssl_sni)
+            .field("channel_binding", &self.channel_binding)
+            .field("require_auth", &self.require_auth)
             .field("keepalives", &self.keepalives)
             .field("keepalives_idle", &self.keepalives_idle)
             .field("keepalives_interval", &self.keepalives_interval)
@@ -197,6 +370,8 @@ impl Default for ConnectOptions {
             ssl_min_protocol_version: TlsVersion::Tls12,
             ssl_max_protocol_version: None,
             ssl_sni: true,
+            channel_binding: ChannelBinding::Prefer,
+            require_auth: RequireAuth::default(),
             oauth_token: None,
             runtime_params: Vec::new(),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -297,6 +472,9 @@ impl ConnectOptions {
         }
         if self.oauth_token.is_some() && self.ssl_mode != SslMode::VerifyFull {
             return Err(Error::interface("OAuth requires sslmode=verify-full"));
+        }
+        if self.channel_binding == ChannelBinding::Require && self.ssl_mode == SslMode::Disabled {
+            return Err(Error::interface("channel_binding=require requires TLS"));
         }
         if self.port == 0 {
             return Err(Error::interface("port must be greater than 0"));
@@ -440,14 +618,30 @@ impl ConnectOptions {
     /// `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` または `TLSv1.3`) /
     /// `keepalives` (0 は無効、それ以外は有効) / `keepalives_idle` (秒) /
     /// `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。
+    /// `channel_binding` (`disable` / `prefer` / `require`) と `require_auth` も指定できる。
     /// キープアライブの調整値と `tcp_user_timeout` の 0 は OS の既定値を表す。
     /// 未対応のキーは黙って無視せずエラーにする。
     /// `options` (起動時のコマンドラインオプション) も指定できる。
     /// 追加の起動パラメーター ([`ConnectOptions::runtime_params`]) は
     /// 接続文字列では指定できない。API から設定するか、`options` に `-c` で指定する。
     pub fn from_conninfo(conninfo: &str) -> Result<Self> {
+        Self::from_conninfo_inner(conninfo, None)
+    }
+
+    /// 指定したキーだけを許可して libpq 形式の接続文字列から接続オプションを構築する。
+    ///
+    /// 信頼できない接続文字列を扱う場合に、ファイル読み込みや平文接続を選ぶキーを
+    /// 制限するために使う。`allowed_keys` が空の場合は、どのキーも許可しない。
+    /// `dbname` と `database` は同じキーとして扱う。
+    /// 許可外のキーは値の解釈やファイル読み込みより前にエラーにする。
+    pub fn from_conninfo_with_allowed_keys(conninfo: &str, allowed_keys: &[&str]) -> Result<Self> {
+        Self::from_conninfo_inner(conninfo, Some(allowed_keys))
+    }
+
+    fn from_conninfo_inner(conninfo: &str, allowed_keys: Option<&[&str]>) -> Result<Self> {
         let mut options = Self::default();
         for (key, value) in parse_conninfo(conninfo)? {
+            ensure_allowed_key(&key, allowed_keys, OptionSource::ConnInfo)?;
             options.set_option(&key, value, OptionSource::ConnInfo)?;
         }
         Ok(options)
@@ -462,6 +656,19 @@ impl ConnectOptions {
     /// libpq の接続文字列の仕様に基づく。
     /// <https://www.postgresql.org/docs/19/libpq-connect.html>
     pub fn from_url(url: &str) -> Result<Self> {
+        Self::from_url_inner(url, None)
+    }
+
+    /// 指定したキーだけを許可して URL から接続オプションを構築する。
+    ///
+    /// URL の authority と path もそれぞれ `host` / `port` / `user` / `password` /
+    /// `database` のキーとして許可リストの対象になる。クエリ文字列のキーは
+    /// そのまま検査する。`allowed_keys` が空の場合は、どのキーも許可しない。
+    pub fn from_url_with_allowed_keys(url: &str, allowed_keys: &[&str]) -> Result<Self> {
+        Self::from_url_inner(url, Some(allowed_keys))
+    }
+
+    fn from_url_inner(url: &str, allowed_keys: Option<&[&str]>) -> Result<Self> {
         let rest = url
             .strip_prefix("postgres://")
             .or_else(|| url.strip_prefix("postgresql://"))
@@ -481,29 +688,35 @@ impl ConnectOptions {
 
         let mut options = Self::default();
         if let Some(userinfo) = userinfo {
+            ensure_allowed_key("user", allowed_keys, OptionSource::Url)?;
             let (user, password) = match userinfo.split_once(':') {
                 Some((user, password)) => (user, Some(password)),
                 None => (userinfo, None),
             };
             options.user = percent_decode(user)?;
             if let Some(password) = password {
+                ensure_allowed_key("password", allowed_keys, OptionSource::Url)?;
                 options.password = percent_decode(password)?.into_bytes();
             }
         }
         if !authority.is_empty() {
             let (host, port) = parse_url_authority(authority)?;
             if let Some(host) = host {
+                ensure_allowed_key("host", allowed_keys, OptionSource::Url)?;
                 options.host = percent_decode(&host)?;
             }
             if let Some(port) = port {
+                ensure_allowed_key("port", allowed_keys, OptionSource::Url)?;
                 options.port = port;
             }
         }
         if !path.is_empty() {
+            ensure_allowed_key("database", allowed_keys, OptionSource::Url)?;
             options.database = Some(percent_decode(path)?);
         }
         if let Some(query) = query {
             for (key, value) in parse_url_query(query)? {
+                ensure_allowed_key(&key, allowed_keys, OptionSource::Url)?;
                 options.set_option(&key, value, OptionSource::Url)?;
             }
         }
@@ -540,6 +753,8 @@ impl ConnectOptions {
                 self.connect_timeout = Duration::from_secs(seconds);
             }
             "sslmode" => self.ssl_mode = SslMode::from_str(&value)?,
+            "channel_binding" => self.channel_binding = ChannelBinding::from_str(&value)?,
+            "require_auth" => self.require_auth = RequireAuth::parse(&value)?,
             "sslrootcert" => self.ssl_ca = Some(value),
             "sslcert" => self.ssl_cert = Some(value),
             "sslkey" => self.ssl_key = Some(value),
@@ -643,6 +858,44 @@ impl OptionSource {
             Self::ConnInfo => "Unsupported connection option",
             Self::Url => "Unsupported URL connection option",
         }
+    }
+
+    /// キーが許可リストに含まれないときのエラーメッセージを返す。
+    fn disallowed_message(self) -> &'static str {
+        match self {
+            Self::ConnInfo => "Connection option is not allowed",
+            Self::Url => "URL connection option is not allowed",
+        }
+    }
+}
+
+/// 接続文字列のキーが許可リストに含まれることを確認する。
+///
+/// キー名はエラーメッセージに含めない。引用符を付け忘れた値の後半がキーとして
+/// 解釈された場合に、パスワードの断片をログへ出さないためである。
+fn ensure_allowed_key(
+    key: &str,
+    allowed_keys: Option<&[&str]>,
+    source: OptionSource,
+) -> Result<()> {
+    let Some(allowed_keys) = allowed_keys else {
+        return Ok(());
+    };
+    if allowed_keys
+        .iter()
+        .any(|allowed| canonical_connection_key(allowed) == canonical_connection_key(key))
+    {
+        Ok(())
+    } else {
+        Err(Error::interface(source.disallowed_message()))
+    }
+}
+
+/// 接続文字列のキーの別名を同じ名前へそろえる。
+fn canonical_connection_key(key: &str) -> &str {
+    match key {
+        "dbname" => "database",
+        key => key,
     }
 }
 
@@ -1250,6 +1503,13 @@ pub struct Connection {
     parse_complete_seen: bool,
     cancellation_error_seen: bool,
     secure: bool,
+    /// TLS サーバー証明書の `tls-server-end-point` ハッシュ。
+    ///
+    /// I/O 層が検証済み TLS の確立後にだけ設定する。Sans I/O 層は証明書を
+    /// 検証できないため、この値を信頼する。
+    channel_binding_data: Option<Vec<u8>>,
+    /// 実際に SCRAM-SHA-256-PLUS の認証交換を開始したかどうか。
+    channel_binding_active: bool,
     needs_tls_upgrade: bool,
     tls_requested: bool,
     result: Option<QueryResult>,
@@ -1321,6 +1581,8 @@ impl Connection {
             parse_complete_seen: false,
             cancellation_error_seen: false,
             secure: false,
+            channel_binding_data: None,
+            channel_binding_active: false,
             needs_tls_upgrade: false,
             tls_requested: false,
             result: None,
@@ -1357,6 +1619,15 @@ impl Connection {
     /// 信頼チェーンと接続先の名前の両方を検証した後にのみ `true` を渡す。
     pub fn set_secure(&mut self, secure: bool) {
         self.secure = secure;
+    }
+
+    /// 検証済み TLS サーバー証明書のチャネルバインディング用ハッシュを設定する。
+    ///
+    /// `data` は RFC 5929 の `tls-server-end-point` に従ってサーバー証明書の
+    /// DER をハッシュした値でなければならない。I/O 層が TLS の検証を完了した後に
+    /// だけ呼び、平文接続や検証前の証明書では `None` を設定する。
+    pub fn set_channel_binding_data(&mut self, data: Option<Vec<u8>>) {
+        self.channel_binding_data = data;
     }
 
     /// TLS 接続が確立されているかどうか。
@@ -2933,12 +3204,147 @@ mod tests {
         let error = ConnectOptions::from_conninfo("password='synthetic-password")
             .expect_err("閉じていないパスワードを受理しました");
         assert!(!error.to_string().contains("synthetic-password"));
-        assert!(ConnectOptions::from_conninfo("channel_binding=require").is_err());
-        assert!(ConnectOptions::from_url("postgres://host?require_auth=scram-sha-256").is_err());
+        let channel_binding = ConnectOptions::from_conninfo("channel_binding=require")
+            .expect("channel_binding を読めません");
+        assert_eq!(
+            channel_binding.channel_binding,
+            ChannelBinding::Require,
+            "channel_binding の値が一致しません"
+        );
+        let require_auth = ConnectOptions::from_url("postgres://host?require_auth=scram-sha-256")
+            .expect("require_auth を読めません");
+        assert_eq!(
+            require_auth.require_auth.as_str(),
+            "scram-sha-256",
+            "require_auth の値が一致しません"
+        );
         // libpq にない独自キーも、接続文字列でも URL でも未対応のキーとして拒否する。
         assert!(ConnectOptions::from_conninfo("allow_insecure_remote=true").is_err());
         assert!(ConnectOptions::from_url("postgres://host?allow_insecure_remote=true").is_err());
         assert!(ConnectOptions::from_url("postgres://host?password=%x0").is_err());
+    }
+
+    /// チャネルバインディングと認証方式要件の解析を検証する。
+    #[test]
+    fn test_channel_binding_and_require_auth() {
+        assert_eq!(
+            ConnectOptions::default().channel_binding,
+            ChannelBinding::Prefer,
+            "channel_binding の既定値が prefer ではありません"
+        );
+        for (text, expected) in [
+            ("disable", ChannelBinding::Disable),
+            ("prefer", ChannelBinding::Prefer),
+            ("require", ChannelBinding::Require),
+        ] {
+            let options = ConnectOptions::from_conninfo(&format!("channel_binding={text}"))
+                .expect("channel_binding を読めません");
+            assert_eq!(options.channel_binding, expected);
+        }
+        assert!(ConnectOptions::from_conninfo("channel_binding=unknown").is_err());
+        assert!(
+            ConnectOptions {
+                ssl_mode: SslMode::Disabled,
+                channel_binding: ChannelBinding::Require,
+                ..ConnectOptions::default()
+            }
+            .validate()
+            .is_err(),
+            "TLS なしの channel_binding=require を受理しました"
+        );
+
+        let empty = RequireAuth::default();
+        assert!(empty.allows_scram_sha256());
+        assert!(empty.allows_oauth());
+        assert!(empty.allows_none());
+        assert!(empty.allows_password());
+
+        let scram = RequireAuth::parse("scram-sha-256").expect("require_auth を読めません");
+        assert!(scram.allows_scram_sha256());
+        assert!(!scram.allows_oauth());
+        assert!(!scram.allows_none());
+        assert!(!scram.allows_password());
+
+        let negated = RequireAuth::parse("!password").expect("require_auth を読めません");
+        assert!(!negated.allows_password());
+        assert!(negated.allows_scram_sha256());
+        assert!(negated.allows_none());
+
+        let no_none = RequireAuth::parse("!none").expect("require_auth を読めません");
+        assert!(!no_none.allows_none());
+
+        let both = RequireAuth::parse("scram-sha-256,none").expect("require_auth を読めません");
+        assert!(both.allows_scram_sha256());
+        assert!(both.allows_none());
+
+        for invalid in [
+            "unknown",
+            "",
+            "scram-sha-256,",
+            "scram-sha-256,scram-sha-256",
+            "!password,scram-sha-256",
+            "password,!md5",
+        ] {
+            if invalid.is_empty() {
+                continue;
+            }
+            assert!(
+                RequireAuth::parse(invalid).is_err(),
+                "不正な require_auth を受理しました: {invalid}"
+            );
+        }
+    }
+
+    /// 接続文字列のキー許可リストを検証する。
+    #[test]
+    fn test_connection_string_allowed_keys() {
+        let allowed = ConnectOptions::from_conninfo_with_allowed_keys(
+            "host=localhost dbname=app",
+            &["host", "database"],
+        )
+        .expect("許可したキーを読めません");
+        assert_eq!(allowed.host, "localhost");
+        assert_eq!(allowed.database.as_deref(), Some("app"));
+
+        assert!(
+            ConnectOptions::from_conninfo_with_allowed_keys(
+                "host=localhost sslmode=disable",
+                &["host"],
+            )
+            .is_err(),
+            "許可していない sslmode を受理しました"
+        );
+        assert!(
+            ConnectOptions::from_conninfo_with_allowed_keys("host=localhost", &[]).is_err(),
+            "空の許可リストでキーを受理しました"
+        );
+        let error =
+            ConnectOptions::from_conninfo_with_allowed_keys("password=synthetic-secret", &["host"])
+                .expect_err("許可していないパスワードを受理しました");
+        assert!(
+            !error.to_string().contains("synthetic-secret"),
+            "許可リストのエラーにパスワードを含めました"
+        );
+
+        let url = ConnectOptions::from_url_with_allowed_keys(
+            "postgres://user:pass@host:5433/app?sslmode=disable",
+            &["user", "password", "host", "port", "database", "sslmode"],
+        )
+        .expect("許可した URL を読めません");
+        assert_eq!(url.user, "user");
+        assert_eq!(url.port, 5433);
+        assert!(
+            ConnectOptions::from_url_with_allowed_keys(
+                "postgres://host/app?sslmode=disable",
+                &["host", "database"],
+            )
+            .is_err(),
+            "許可していない URL の sslmode を受理しました"
+        );
+        assert!(
+            ConnectOptions::from_url_with_allowed_keys("postgres://host", &[]).is_err(),
+            "空の許可リストで URL のホストを受理しました"
+        );
     }
 
     /// TLS 応答と直後の未検証データが別々に届いても接続を閉じる。

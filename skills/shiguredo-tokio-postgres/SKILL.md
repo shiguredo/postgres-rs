@@ -77,6 +77,8 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `ssl_min_protocol_version` | `TlsVersion::Tls12` | TLS の最小バージョン |
 | `ssl_max_protocol_version` | `None` | TLS の最大バージョン |
 | `ssl_sni` | `true` | SNI で接続先のホスト名を送るか (IP アドレスの場合は送らない) |
+| `channel_binding` | `ChannelBinding::Prefer` | `Disable` / `Prefer` / `Require`。TLS 接続の SCRAM でチャネルバインディングを使う方針 |
+| `require_auth` | 空 (すべて許可) | サーバーに要求する認証方式。`scram-sha-256` や `!password` などを指定する。`!password` は認証を必須にしない |
 | `keepalives` | `true` | TCP キープアライブを使うか |
 | `keepalives_idle` / `keepalives_interval` | `None` | キープアライブの無通信時間と再送間隔 (1 秒以上の秒単位)。`None` は OS の既定値 |
 | `keepalives_count` | `None` | 切断と判断するまでの回数。`None` は OS の既定値 |
@@ -87,7 +89,9 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `max_notice_queue` | `1024` | 保持する NOTICE の上限。超えた場合は古いものから捨てる |
 | `max_notification_queue` | `4096` | 保持する非同期通知の上限。超えた場合は古いものから捨てる |
 
-接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`channel_binding`、`target_session_attrs`、`hostaddr` など) はエラーになる。
+接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `channel_binding` / `require_auth` / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`target_session_attrs`、`hostaddr` など) はエラーになる。
+
+信頼できない接続文字列を扱う場合は、`ConnectOptions::from_conninfo_with_allowed_keys` または `ConnectOptions::from_url_with_allowed_keys` で許可するキーを制限できる。空の許可リストはすべてのキーを拒否する。
 
 `sslmode=disable` は平文接続を明示する指定。ローカル以外のホストへ接続すると、通信が暗号化されず接続先の身元も検証されない。接続時には警告ログを出す。
 
@@ -96,6 +100,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 - Unix ドメインソケットで `sslmode=disable` 以外を指定する
 - `sslmode=disable` と TLS の証明書の設定を一緒に指定する
 - `oauth_token` を `verify-full` 以外で使う
+- `channel_binding=require` を TLS なし (`sslmode=disable`) で使う
 - `sslmode=verify-ca` で `sslrootcert` を指定しない
 - `keepalives=false` とキープアライブの調整値を一緒に指定する、Unix ドメインソケットで TCP の設定を指定する
 - `ssl_min_protocol_version` が `ssl_max_protocol_version` を超える
@@ -123,6 +128,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `begin()` / `begin_with(TxOptions)` | トランザクションを開始する |
 | `batch_execute(batch)` / `batch_execute_rows(batch)` | 複数の文を 1 往復で送る。文ごとの影響行数か結果セットを返す |
 | `copy_in(sql, data)` / `copy_out(sql)` | `COPY FROM STDIN` / `COPY TO STDOUT` を一度に実行する |
+| `copy_from_rows` / `copy_from_with` | 表名・列名と `Value` の行データから COPY を組み立てる。識別子を引用し、COPY テキスト形式へ変換する |
 | `copy_in_begin` / `send_copy_data` / `send_copy_done` / `send_copy_fail` / `finish_copy_in` | CopyIn を少しずつ送る |
 | `copy_out_begin` / `read_copy_out_data` / `finish_copy_out` | CopyOut を少しずつ受け取る |
 | `next_notification()` / `drain_notifications()` | `LISTEN` の通知を待つ・受信済みの通知を取り出す |
@@ -188,6 +194,8 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | --- | --- |
 | `acquire()` / `acquire_with_timeout(d)` | 接続を借りる (`PooledConnection`)。`drop` で返却する |
 | `try_acquire()` | アイドル接続があれば借りる。最大接続数の空きは待たず、新しい接続も作らない。マネージャへの問い合わせと `on_acquire` は待つ。アイドルが長い接続でも ping しない |
+| `ping()` / `execute()` / `query_all()` / `query_one()` / `query_opt()` | プールから接続を借りて実行し、終了時に返却する |
+| `batch_execute()` / `copy_in()` / `copy_out()` | プールから接続を借りて、バッチまたは COPY を実行して返却する |
 | `stat()` | `PoolStat` (接続数の内訳、取得の待ち時間、破棄の理由の内訳など) |
 | `config()` | 起動時に渡した `PoolConfig` を参照する |
 | `reset()` | アイドル接続を破棄し、貸出中の接続は返却時に破棄する。新しい接続は次の取得で確立する |
@@ -325,4 +333,4 @@ async fn main() {
 
 ## 対応しない機能
 
-MD5 認証、`sslmode=allow` / `prefer`、チャネルバインディング (SCRAM-SHA-256-PLUS)、Kerberos / GSSAPI / SSPI、OAuth のトークン取得、`.pgpass` / サービスファイル / libpq の環境変数、複数ホストとフェイルオーバー、`sslnegotiation=direct`、レプリケーション接続と `COPY BOTH`、任意の Sync / Flush を使うパイプライン、ラージオブジェクト専用 API、プロトコル 3.2、バイナリ形式、Function Call、`hostaddr`、`require_auth`、失効リスト (`sslcrl`)、暗号化された秘密鍵 (`sslpassword`)、`sslcertmode`、TLS 1.2 より前のバージョン、600,000 回を超える SCRAM の反復回数、CN だけのサーバー証明書と X.509 v1 の証明書。理由はリポジトリの `docs/unsupported-features.md` にある。
+MD5 認証、`sslmode=allow` / `prefer`、Kerberos / GSSAPI / SSPI、OAuth のトークン取得、`.pgpass` / サービスファイル / libpq の環境変数、複数ホストとフェイルオーバー、`sslnegotiation=direct`、レプリケーション接続と `COPY BOTH`、任意の Sync / Flush を使うパイプライン、ラージオブジェクト専用 API、プロトコル 3.2、バイナリ形式、Function Call、`hostaddr`、失効リスト (`sslcrl`)、暗号化された秘密鍵 (`sslpassword`)、`sslcertmode`、TLS 1.2 より前のバージョン、600,000 回を超える SCRAM の反復回数、CN だけのサーバー証明書と X.509 v1 の証明書。理由はリポジトリの `docs/unsupported-features.md` にある。

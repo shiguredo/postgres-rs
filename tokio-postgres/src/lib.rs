@@ -29,6 +29,7 @@ pub use shiguredo_postgres::protocol;
 
 pub mod batch;
 pub mod connection;
+pub mod copy_from;
 pub mod cursor;
 pub mod pool;
 pub mod row;

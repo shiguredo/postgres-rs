@@ -17,7 +17,8 @@ use shiguredo_postgres::connection::{AuthState, Connection as InnerConnection};
 // 利用者は shiguredo_tokio_postgres クレートだけに依存すればよい。
 // ドキュメントは sans I/O 実装側のものが引き継がれる。
 pub use shiguredo_postgres::connection::{
-    ConnectOptions, Notification, PreparedStatement, QueryResult, SslMode, TlsVersion,
+    ChannelBinding, ConnectOptions, Notification, PreparedStatement, QueryResult, RequireAuth,
+    SslMode, TlsVersion,
 };
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -629,6 +630,26 @@ impl Connection {
             if self.inner.needs_tls_upgrade() {
                 self.upgrade_to_tls().await?;
                 self.inner.set_secure(true);
+                match channel_binding_data(
+                    self.stream
+                        .as_ref()
+                        .ok_or_else(|| Error::interface("No stream after TLS upgrade"))?,
+                    self.inner.options().channel_binding,
+                ) {
+                    Ok(data) => self.inner.set_channel_binding_data(data),
+                    Err(error)
+                        if self.inner.options().channel_binding != ChannelBinding::Require =>
+                    {
+                        // Prefer では、証明書の署名アルゴリズムなどからハッシュを
+                        // 計算できない場合に通常の SCRAM-SHA-256 へフォールバックする。
+                        tracing::debug!(
+                            error = %error,
+                            "Channel binding data is unavailable; continuing without channel binding"
+                        );
+                        self.inner.set_channel_binding_data(None);
+                    }
+                    Err(error) => return Err(error),
+                }
                 state = self.inner.request_authentication_send_startup()?;
             }
         }
@@ -2319,6 +2340,31 @@ async fn establish_tls(plain: TcpStream, options: &ConnectOptions) -> Result<Con
         .await
         .map_err(|error| Error::operational(format!("TLS handshake failed: {error}")))?;
     Ok(ConnectionStream::Tls(Box::new(tls)))
+}
+
+/// 検証済み TLS 接続からチャネルバインディング用の証明書ハッシュを取り出す。
+///
+/// チャネルバインディングを無効にしている場合や TLS を使っていない場合は `None` を返す。
+/// TLS の検証自体はハンドシェイクで完了しており、この関数はピア証明書の
+/// 署名アルゴリズムからハッシュを選ぶだけである。
+fn channel_binding_data(
+    stream: &ConnectionStream,
+    channel_binding: ChannelBinding,
+) -> Result<Option<Vec<u8>>> {
+    if channel_binding == ChannelBinding::Disable {
+        return Ok(None);
+    }
+    let ConnectionStream::Tls(tls) = stream else {
+        return Ok(None);
+    };
+    let (_, connection) = tls.get_ref();
+    let certificate = connection
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .ok_or_else(|| {
+            Error::operational("No server certificate is available for channel binding")
+        })?;
+    tls::tls_server_end_point_hash(certificate).map(Some)
 }
 
 #[cfg(test)]

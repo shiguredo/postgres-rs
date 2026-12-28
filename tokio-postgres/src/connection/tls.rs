@@ -5,6 +5,7 @@
 
 use super::{ConnectOptions, SslMode, TlsVersion};
 use crate::error::{Error, Result};
+use aws_lc_rs::digest;
 use rustls::client::WantsClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -16,12 +17,76 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use shiguredo_postgres::connection::SYSTEM_ROOT_CERTIFICATES;
 use std::net::IpAddr;
 use std::sync::Arc;
+use x509_parser::parse_x509_certificate;
+use x509_parser::signature_algorithm::SignatureAlgorithm;
 
 /// TLS の ALPN で申し出る PostgreSQL のプロトコル識別子。
 ///
 /// IANA の TLS ALPN Protocol IDs に登録された値で、PostgreSQL 19 の
 /// src/include/libpq/pqcomm.h の PG_ALPN_PROTOCOL と同じである。
 const ALPN_PROTOCOL: &[u8] = b"postgresql";
+
+/// 検証済み TLS サーバー証明書の `tls-server-end-point` ハッシュを返す。
+///
+/// RFC 5929 §4.1 に従い、証明書の署名アルゴリズムに対応するハッシュを使う。
+/// MD5 と SHA-1 の署名は SHA-256 に読み替える。対応しない署名アルゴリズムでは
+/// エラーを返し、`channel_binding=require` の接続を成功させない。
+pub(super) fn tls_server_end_point_hash(certificate: &CertificateDer<'_>) -> Result<Vec<u8>> {
+    let (_, certificate_x509) = parse_x509_certificate(certificate.as_ref()).map_err(|error| {
+        Error::operational(format!("Failed to parse server certificate: {error}"))
+    })?;
+    let algorithm = certificate_hash_algorithm(&certificate_x509)?;
+    Ok(digest::digest(algorithm, certificate.as_ref())
+        .as_ref()
+        .to_vec())
+}
+
+/// 証明書の署名アルゴリズムから、`tls-server-end-point` に使うハッシュを選ぶ。
+fn certificate_hash_algorithm(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<&'static digest::Algorithm> {
+    let oid = certificate.signature_algorithm.algorithm.to_id_string();
+    match oid.as_str() {
+        // MD5 と SHA-1 は SHA-256 に読み替える (RFC 5929 §4.1)。
+        "1.2.840.113549.1.1.4" | "1.2.840.113549.1.1.5" | "1.2.840.10045.4.1" => {
+            Ok(&digest::SHA256)
+        }
+        "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" => Ok(&digest::SHA256),
+        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Ok(&digest::SHA384),
+        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Ok(&digest::SHA512),
+        // RSASSA-PSS はパラメーターのハッシュアルゴリズムを使う。
+        "1.2.840.113549.1.1.10" => {
+            let algorithm = SignatureAlgorithm::try_from(&certificate.signature_algorithm)
+                .map_err(|error| {
+                    Error::operational(format!(
+                        "Failed to parse server certificate signature algorithm: {error}"
+                    ))
+                })?;
+            let SignatureAlgorithm::RSASSA_PSS(parameters) = algorithm else {
+                return Err(Error::operational(
+                    "Server certificate has an unexpected signature algorithm",
+                ));
+            };
+            digest_algorithm_for_oid(&parameters.hash_algorithm_oid().to_id_string())
+        }
+        _ => Err(Error::operational(format!(
+            "Channel binding is not supported for server certificate signature algorithm {oid}"
+        ))),
+    }
+}
+
+/// RSASSA-PSS のハッシュアルゴリズム OID を aws-lc-rs のハッシュへ変換する。
+fn digest_algorithm_for_oid(oid: &str) -> Result<&'static digest::Algorithm> {
+    match oid {
+        "1.2.840.113549.2.5" | "1.3.14.3.2.26" => Ok(&digest::SHA256),
+        "2.16.840.1.101.3.4.2.1" => Ok(&digest::SHA256),
+        "2.16.840.1.101.3.4.2.2" => Ok(&digest::SHA384),
+        "2.16.840.1.101.3.4.2.3" => Ok(&digest::SHA512),
+        _ => Err(Error::operational(format!(
+            "Channel binding is not supported for server certificate hash algorithm {oid}"
+        ))),
+    }
+}
 
 /// ホスト名または IP アドレスから TLS の ServerName を生成する。
 ///
@@ -291,6 +356,25 @@ impl ServerCertVerifier for NoNameVerifier {
 mod tests {
     use super::*;
     use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    /// サーバー証明書の署名ハッシュを tls-server-end-point として返すことを確認する。
+    #[test]
+    fn test_tls_server_end_point_hash() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("検証用サーバーの鍵を生成できません");
+        let certificate = rcgen::CertificateParams::new(vec!["db.example.invalid".to_owned()])
+            .expect("検証用サーバー名を設定できません")
+            .self_signed(&key)
+            .expect("検証用サーバー証明書を署名できません");
+        let actual = tls_server_end_point_hash(certificate.der())
+            .expect("チャネルバインディング用ハッシュを計算できません");
+        let expected = digest::digest(&digest::SHA256, certificate.der().as_ref());
+        assert_eq!(
+            actual,
+            expected.as_ref(),
+            "tls-server-end-point のハッシュが一致しません"
+        );
+    }
 
     #[tokio::test]
     async fn test_certificate_verification_by_ssl_mode() {

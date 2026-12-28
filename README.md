@@ -30,10 +30,10 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
 - 名前付きステートメントを作らない 1 往復のパラメーター付きクエリ
 - 行の取得
   - 行の逐次取得
-  - 行数の検査付き取得 (`query_one` / `query_opt`)
-  - すべての行の取得 (`query_all`)
-  - 列番号・列名からの型付き取得 (`Row`)
-  - 配列の `Vec<T>` / `Vec<Option<T>>` での取得 (多次元は入れ子の `Vec`)
+  - 行数の検査付き取得
+  - すべての行の取得
+  - 列番号・列名からの型付き取得
+  - 配列の取得 (NULL を含む配列と多次元配列にも対応)
 - バッチクエリ
   - 複数ステートメントを 1 往復で送信
   - ステートメントごとの結果セット取得
@@ -42,16 +42,18 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
 - COPY プロトコル
   - CopyIn
   - CopyOut
+  - 表名・列名・行データから組み立てる構造化 COPY
 - LISTEN / NOTIFY
 - トランザクション
   - セーブポイント
   - 自動ロールバック
 - コネクションプール
-  - Ping による生存確認
+  - 生存確認
+  - プールから直接実行できるクエリ・バッチ・COPY
   - 最小接続の維持
   - 統計取得
   - リセット
-  - セッションの初期化 (`DISCARD ALL`)
+  - セッションの初期化
   - 接続生成処理の差し替え
 - 接続ライフサイクルのフック
   - 確立前
@@ -62,13 +64,15 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
   - クローズ前
 - クエリタイムアウト
   - サーバー側キャンセル
-  - 別タスクからのキャンセル (`CancelToken`)
+  - 別タスクからのキャンセル
 - 接続設定
-  - 起動パラメーター (`search_path` 等)
-  - 起動時のコマンドラインオプション (`options`。接続文字列と URL でも指定できる)
-  - TCP キープアライブ (既定で有効) と `tcp_user_timeout`
+  - 起動パラメーター
+  - 起動時のコマンドラインオプション (接続文字列と URL でも指定できる)
+  - TCP キープアライブ (既定で有効) と送信タイムアウト
 - 認証
   - SCRAM-SHA-256
+  - SCRAM-SHA-256-PLUS (チャネルバインディング)
+  - 認証方式の制限
   - サーバー側で認証要求を省略する方式
   - ローカル開発用の平文パスワード
   - OAuth
@@ -76,21 +80,23 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
     - PostgreSQL 18 以降
     - 検証済み TLS が必須
 - TLS
-  - 既定は `sslmode=verify-full`
+  - 既定はホスト名と証明書チェーンを検証
   - 開発用の平文接続は明示指定
-  - TLS 1.2 / 1.3 の範囲指定 (`ssl_min_protocol_version` / `ssl_max_protocol_version`)
-  - SNI の無効化 (`sslsni=0`)
+  - TLS 1.2 / 1.3 の範囲指定
+  - SNI の無効化
   - クライアント証明書 (秘密鍵は PKCS#8 / PKCS#1 / SEC1)
+  - チャネルバインディング
 - Unix ドメインソケット
 - 接続文字列
   - libpq 形式
   - `postgres://` URL
+  - キーの許可リストによる未許可キーの拒否
 - 型変換
   - bool / 整数 / 浮動小数 / NUMERIC / oid / oid8 (PostgreSQL 19 以降) / bytea / UUID / JSON / JSONB / date / time / timestamp / timestamptz / interval / inet / cidr / macaddr / macaddr8 と、それらの配列
-  - interval は `IntervalStyle` が既定の `postgres` のときに変換し、ほかの形式はテキストとして返す
+  - interval は既定の IntervalStyle のときに変換し、ほかの形式はテキストとして返す
   - timetz / 範囲型などそれ以外の型はテキストとして返す
-  - 範囲型など主な組み込み型の配列は、要素がテキストの配列として返す (対象は `constants::oid::array` に挙げた型、`box` の配列は含まない)
-  - 独自の変換の登録 (`register_converter`)
+  - 範囲型など主な組み込み型の配列は、要素がテキストの配列として返す
+  - 独自の変換の登録
 
 対応しない機能とその理由は [意図的に実装しない機能](docs/unsupported-features.md) を参照してください。
 
@@ -106,7 +112,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 
 - Rust 1.95 以降が必要です
 - 対応 OS は Linux / macOS などの Unix 系 OS です。Windows には対応していません
-- 以下の例の `#[tokio::main]` は、tokio の `macros` と `rt-multi-thread` を使います
+- 以下の例は tokio のマクロとマルチスレッドランタイムを使います
 - TLS と暗号処理には rustls と aws-lc-rs を使うため、OpenSSL は不要です
 
 ## 使い方
@@ -170,6 +176,17 @@ let options = ConnectOptions::from_url(
 
 URL ではクエリ文字列に同じキーを指定します。未対応のキーは無視せずエラーにします。
 接続文字列の値に空白を含める場合は単一引用符で囲み、値の中の `'` と `\` は `\` でエスケープします (libpq と同じ規則)。空の値は `''` と書きます。
+信頼できない接続文字列を扱う場合は、許可するキーを明示します。空の許可リストはすべてのキーを拒否します。
+
+```rust
+use shiguredo_tokio_postgres::connection::ConnectOptions;
+
+let options = ConnectOptions::from_conninfo_with_allowed_keys(
+    "host=127.0.0.1 port=5432 user=postgres password=password dbname=mydb sslmode=verify-full",
+    &["host", "port", "user", "password", "database", "sslmode"],
+)
+.expect("接続文字列の解析に失敗しました");
+```
 
 | キー | 内容 |
 | --- | --- |
@@ -184,14 +201,18 @@ URL ではクエリ文字列に同じキーを指定します。未対応のキ�
 | `sslrootcert` / `sslcert` / `sslkey` | CA 証明書、クライアント証明書、クライアント秘密鍵のファイルパス |
 | `sslsni` | SNI を送るか (`1` は送る、`0` は送らない)。既定は `1` |
 | `ssl_min_protocol_version` / `ssl_max_protocol_version` | `TLSv1.2` / `TLSv1.3`。既定の最小は `TLSv1.2` |
+| `channel_binding` | SCRAM 認証でチャネルバインディングを使う方針 (`disable` / `prefer` / `require`)。既定は `prefer` |
+| `require_auth` | サーバーに要求する認証方式 (`scram-sha-256`、`oauth`、`none` などと `!` による否定指定)。空の場合はすべての方式を許可する |
 | `keepalives` | TCP キープアライブを使うか (`0` は使わない)。既定は使う |
 | `keepalives_idle` / `keepalives_interval` | キープアライブの無通信時間と再送間隔 (秒)。`0` は OS の既定値 |
 | `keepalives_count` | 切断と判断するまでに失ってよいキープアライブの数。`0` は OS の既定値 |
 | `tcp_user_timeout` | 送信データの確認応答を待つ上限 (ミリ秒)。`0` は OS の既定値。Linux と Android のみ |
 
+認証方式の要件は libpq と同じ方式名を受け付けますが、この実装が実際に完了できるのは SCRAM-SHA-256、検証済み TLS での OAUTHBEARER、ローカル開発接続での平文パスワード、認証省略だけです。それ以外の方式だけを要求する設定では接続は失敗します。
+
 ### プリペアドステートメント
 
-`execute` は同じ SQL の文をキャッシュします。一度だけの SQL には `execute_uncached` を使います。
+同じ SQL を繰り返す場合は、接続ごとにステートメントをキャッシュします。一度だけの SQL ではキャッシュを使わずに実行する方法もあります。
 
 ```rust
 use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
@@ -210,6 +231,11 @@ async fn main() {
         .await
         .expect("クエリの実行に失敗しました");
 
+    // 一度だけの SQL はキャッシュを使わずに実行する
+    conn.execute_uncached("SELECT 1", &[], false)
+        .await
+        .expect("クエリの実行に失敗しました");
+
     // 明示的な準備と実行
     let statement = conn.prepare("SELECT $1::int + $2::int").await.expect("プリペアドステートメントの準備に失敗しました");
     conn.execute_prepared(&statement, &[Value::Int4(1), Value::Int4(2)], false)
@@ -221,7 +247,7 @@ async fn main() {
 
 ### 行の逐次取得
 
-`unbuffered = true` を渡すと `next_row` で 1 行ずつ `Row` として取得できます。
+大量の行を少しずつ処理する場合は、結果を逐次取得します。読み取りを途中でやめる場合は、残りの行を破棄してから次のクエリを実行します。
 
 ```rust
 conn.execute_uncached("SELECT n FROM generate_series(1, $1::int) AS n", &[Value::Int4(100_000)], true)
@@ -230,13 +256,13 @@ while let Some(row) = conn.next_row().await? {
     let n: i32 = row.get_by_name("n")?;
     println!("{n}");
 }
+// 読み取りを途中でやめる場合は、次のクエリの前に残りの行を破棄する
+// conn.finish_rows().await?;
 ```
-
-読み取りを途中でやめる場合は、次のクエリの前に `finish_rows` で読み残しを破棄します。
 
 ### 行と型付きの値
 
-`query_all` はすべての行を `Row` として返します。`Row` からは列番号か列名で、Rust の型に変換して取り出せます。
+列の値は、列番号または列名を指定して Rust の型として取り出せます。NULL を含む列も扱えます。
 
 ```rust
 use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
@@ -284,9 +310,7 @@ async fn main() {
 }
 ```
 
-列の値は `Value` に変換され、`Row::get` などで次の Rust の型として取り出せます。
-変換できない値は `Value::Text` のまま返ります。
-パラメーターも `Value` で渡します。パラメーターはテキスト形式で送るため、型はクエリの文脈 (`$1::int4` など) で決まります。
+変換できない値はテキストのまま返ります。パラメーターはテキスト形式で送るため、型はクエリの文脈で決まります。
 
 | PostgreSQL の型 | `Value` | 取り出せる Rust の型 |
 | --- | --- | --- |
@@ -311,9 +335,9 @@ async fn main() {
 | 配列 | `Array` | `Vec<T>` / `Vec<Option<T>>` (多次元は入れ子の `Vec`) |
 | それ以外 | `Text` | `String` |
 
-ホスト名が複数のアドレスに解決される場合は、解決された順に接続を試みます。到達できないアドレスと、`connect_timeout` 以内に認証まで完了しないアドレスは飛ばして次を試します。期限はアドレスごとに数え直します。サーバーが認証の失敗などを返した場合は、ほかのアドレスを試さずにそのエラーを返します。
+ホスト名が複数のアドレスに解決される場合は、解決された順に接続を試みます。到達できないアドレスと、接続の期限内に認証まで完了しないアドレスは飛ばして次を試します。期限はアドレスごとに数え直します。サーバーが認証の失敗などを返した場合は、ほかのアドレスを試さずにそのエラーを返します。
 
-パスワードを使う認証を求められたときにパスワードが空の場合は、サーバーへ送らずに `OperationalError` を返します。
+パスワードを使う認証を求められたときにパスワードが空の場合は、サーバーへ送らずにエラーを返します。
 
 ### トランザクション
 
@@ -418,8 +442,46 @@ async fn main() {
 }
 ```
 
-`copy_in` は渡したデータを 64 KiB ごとに分けて送ります。データを少しずつ用意する場合は、`copy_in_begin` の後に `send_copy_data` を繰り返し、`finish_copy_in` で完了します。途中でやめる場合は `send_copy_fail` で理由を送ると、サーバーは COPY を取り消し、`finish_copy_in` がそのエラーを返します。
-`copy_out` は全体をメモリーに読み込みます。大きな結果は `copy_out_begin` の後に `read_copy_out_data` で少しずつ読み、`None` が返ったら `finish_copy_out` を呼びます。COPY OUT にはクライアントから中止するメッセージがないため、途中でやめる場合は `cancel_token` で取り消しを要求してから、`read_copy_out_data` がエラーを返すまで読み進めてください。
+大量のデータを少しずつ送る場合は、COPY 入力のまま複数回に分けて送ります。読み取りも同様に分割できます。入力の途中でやめる場合は、サーバーへ中止理由を送り、応答と同期を回収します。
+
+```rust
+// 入力を分割して送る
+conn.copy_in_begin("COPY users (name) FROM STDIN").await?;
+conn.send_copy_data(b"alice\n").await?;
+conn.send_copy_data(b"bob\n").await?;
+conn.send_copy_done().await?;
+let affected = conn.finish_copy_in().await?;
+
+// 出力を分割して読む
+conn.copy_out_begin("COPY users (name) TO STDOUT").await?;
+while let Some(chunk) = conn.read_copy_out_data().await? {
+    print!("{}", String::from_utf8_lossy(&chunk));
+}
+let affected = conn.finish_copy_out().await?;
+
+// 出力を途中でやめる場合は、キャンセルを要求してからエラーになるまで読み続ける
+```
+
+表名・列名・行データから COPY を組み立てる場合は、識別子の引用と値の変換を行ってくれる API を使います。
+
+```rust
+use shiguredo_tokio_postgres::converters::Value;
+use shiguredo_tokio_postgres::copy_from::copy_from_rows;
+
+let rows = vec![
+    vec![Value::Int4(1), Value::Text("alice".to_string())],
+    vec![Value::Int4(2), Value::Null],
+];
+let affected = copy_from_rows(
+    &mut conn,
+    &["public", "users"],
+    &["id", "name"],
+    &rows,
+)
+.await?;
+
+// 行を都度生成する場合は copy_from_with を使う
+```
 
 ### LISTEN / NOTIFY
 
@@ -472,9 +534,8 @@ async fn main() {
 
 ### TLS とクライアント証明書
 
-既定の `sslmode=verify-full` は、OS の証明書ストアで証明書の信頼チェーンと接続先の名前を検証します。
-`sslrootcert` を指定した場合は、OS の証明書ストアの代わりにその CA で検証します。
-クライアント証明書は `sslcert` と `sslkey` で指定します。
+既定では、OS の証明書ストアで証明書の信頼チェーンと接続先の名前を検証します。
+CA やクライアント証明書、秘密鍵は接続設定で指定します。
 
 ```rust
 use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
@@ -498,13 +559,39 @@ async fn main() {
 | `require` | TLS を必須とする。`sslrootcert` を指定した場合だけ信頼チェーンを検証する |
 | `disable` | 平文で接続する。通信は暗号化されず、接続先の身元も検証しない |
 
-`sslmode=disable` は平文接続を明示する指定です。ローカル以外のホストへ接続する場合は、信頼できる開発用ネットワークと開発専用の資格情報に限って使ってください。ローカル以外への平文接続では、接続時に警告ログを出します。
+平文接続は明示指定です。ローカル以外のホストへ接続する場合は、信頼できる開発用ネットワークと開発専用の資格情報に限って使ってください。ローカル以外への平文接続では、接続時に警告ログを出します。
 
 - TLS の接続に失敗しても、平文には切り替えません
 - 秘密鍵は PEM または DER の PKCS#8、PKCS#1 (RSA)、SEC1 (EC) を受け付けます。暗号化された鍵には対応しません
 - 秘密鍵のファイルは通常ファイルにしてください (シンボリックリンクはたどります)。権限は `0600` 以下、所有者が root の場合は `0640` 以下でなければ、TLS のハンドシェイクを始める前に拒否します (libpq と同じ規則)
-- サーバー証明書には subjectAltName が必要です。`verify-full` は CN だけの証明書を受け付けません
+- サーバー証明書には subjectAltName が必要です。接続先の名前を検証するモードでは CN だけの証明書を受け付けません
 - TLS の ALPN で `postgresql` を申し出ます。別のプロトコルだけを話す TLS サーバーとはハンドシェイクが成立しません
+
+### チャネルバインディングと認証方式の要件
+
+TLS のサーバー証明書に SCRAM 認証を結び付けるチャネルバインディングを利用できます。
+TLS 接続でサーバーが対応していれば既定で使い、使えることを必須にすることもできます。
+OAuth 認証ではチャネルバインディングを使えないため、必須にすると OAuth 接続は失敗します。
+
+サーバーに要求する認証方式も指定できます。認証を必須にする場合は、許可する方式を明示するか、認証省略を禁止します。
+禁止する方式だけを指定する書き方では、認証を省略したサーバーを許可することに注意してください。
+要件を省略した場合は、従来どおりすべての認証方式を許可します。
+
+```rust
+use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
+
+#[tokio::main]
+async fn main() {
+    let options = ConnectOptions::from_conninfo(
+        // TLS 接続で SCRAM-SHA-256-PLUS を必須にし、認証方式は SCRAM に限定する
+        "host=db.example.com dbname=mydb user=app sslmode=verify-full \
+         channel_binding=require require_auth=scram-sha-256",
+    )
+    .expect("接続文字列の解析に失敗しました");
+    let mut conn = Connection::connect(options).await.expect("接続に失敗しました");
+    conn.ping().await.expect("Ping に失敗しました");
+}
+```
 
 ### OAuth 認証
 
@@ -585,16 +672,12 @@ async fn main() {
 
 ### コネクションプール
 
-既定の `RecyclingMethod::Clean` は返却のたびに `DISCARD ALL` を実行し、
-`SET`、一時テーブル、`LISTEN` などのセッション状態を次の利用者に持ち越しません。
-`DISCARD ALL` はプリペアドステートメントも無効にします。
-性能を優先し、セッション状態を利用者間で共有してよい場合だけ
-`RecyclingMethod::Fast` を明示してください。`Fast` は未完了のトランザクションをロールバックするだけで、
-セッション状態は次の利用者に残ります。
-どの方法でも、前の利用者が受け取った結果と NOTICE は返却時に捨てます。`LISTEN` で届いた通知は、`Clean` では捨て、`Fast` では `LISTEN` の登録と一緒に次の利用者へ渡ります。
-`try_acquire` は最大接続数の空きを待たず、アイドル状態が長い接続でも生存確認 (`ping`) を行いません。
-ただし、マネージャへの問い合わせと `on_acquire` の実行は待ちます。
-生存確認を含めて接続を取得する場合は `acquire` を使うか、`on_acquire` を設定してください。
+接続をプールして複数のタスクで共有できます。既定では、接続を返却するたびにセッションを初期化し、変更した設定、一時テーブル、通知の登録、準備した文を次の利用者へ持ち越しません。
+
+性能を優先し、セッション状態を共有してよい場合だけ初期化を省略します。省略した場合も未完了のトランザクションはロールバックし、前の利用者の結果と NOTICE は捨てます。通知は、初期化しない場合に限り登録と一緒に次の利用者へ渡ります。
+
+最大接続数の空きを待たずに取得する方法もあります。その場合、アイドル状態が長い接続でも生存確認は行いません。マネージャへの問い合わせと貸出前の検証は待ちます。生存確認を含めて取得する場合は、通常の取得を使うか貸出前の検証フックを設定します。
+
 設計上の保証と pgxpool / tokio-postgres との比較は
 [`docs/pool-design.md`](docs/pool-design.md) を参照してください。
 
@@ -618,6 +701,7 @@ async fn main() {
     let config = PoolConfig {
         max_size: 10,
         min_idle: 2,
+        // セッション状態を次の利用者へ残す場合は RecyclingMethod::Fast を指定する
         recycling: RecyclingMethod::Clean,
         ..Default::default()
     };
@@ -654,9 +738,19 @@ async fn main() {
 }
 ```
 
-接続確立後に 1 回だけ実行する処理は `with_after_connect` で指定します。
+空きを待たずに取得する例です。
+
+```rust
+let pooled = pool
+    .try_acquire()
+    .await
+    .expect("空き接続の取得に失敗しました")
+    .expect("空き接続がありません");
+```
+
+接続確立後に 1 回だけ実行する処理をフックとして登録できます。
 フックは非同期関数で、エラーを返した接続は破棄されます。
-サーバーの確認や `register_converter` による変換の登録のように、セッション状態に依存しない初期化に使ってください。
+サーバーの確認や、接続ごとに固定したい変換の登録など、セッション状態に依存しない初期化に使います。
 
 ```rust
 use shiguredo_tokio_postgres::error::Error;
@@ -674,8 +768,7 @@ let config = PoolConfig::default().with_after_connect(|conn| {
 });
 ```
 
-既定の `Clean` は返却のたびに `DISCARD ALL` を実行するため、フックの中で `SET` した値や作った一時テーブルは最初の返却で消えます。
-`search_path` や `statement_timeout` のようなセッションの設定は、`DISCARD ALL` の後も残る起動パラメーターで指定してください。
+既定の設定では、接続を返却するたびにセッションが初期化されるため、フックの中で設定した値や作った一時テーブルは最初の返却で消えます。接続後も残すべき設定は、起動パラメーターで指定してください。
 
 ```rust
 use shiguredo_tokio_postgres::connection::ConnectOptions;
@@ -687,9 +780,37 @@ let options = ConnectOptions {
 };
 ```
 
-`with_on_acquire` は貸出前の検証に使い、エラーを返すと接続を破棄して取得をやり直します。
-`with_after_release` は返却後の後始末に使います。
-`RecyclingMethod::Custom` を指定すると、任意の非同期処理でセッションを初期化できます。フックの後に `DEALLOCATE ALL` を実行し、自動で準備した文がサーバーに残らないようにします。
+貸出前の検証や返却後の後始末もフックで登録できます。貸出前の検証でエラーを返した接続は破棄され、別の接続で取得をやり直します。独自の非同期処理でセッションを初期化する方法もあります。
+
+```rust
+use std::sync::Arc;
+use shiguredo_tokio_postgres::pool::{PoolConfig, RecyclingMethod};
+
+let config = PoolConfig::default()
+    .with_on_acquire(|conn| {
+        Box::pin(async move {
+            // 貸出前の検証。エラーなら接続を破棄して取得をやり直す
+            conn.ping().await
+        })
+    })
+    .with_after_release(|conn| {
+        Box::pin(async move {
+            // 返却後の後始末
+            Ok(())
+        })
+    });
+
+let config = PoolConfig {
+    recycling: RecyclingMethod::Custom(Arc::new(|conn| {
+        Box::pin(async move {
+            // 独自の非同期処理でセッションを初期化する
+            // フックの後にサーバー側のプリペアドステートメントが解放される
+            Ok(())
+        })
+    })),
+    ..PoolConfig::default()
+};
+```
 
 ## Agent Skills
 

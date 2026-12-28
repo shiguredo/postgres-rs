@@ -18,8 +18,10 @@
 //! 接続数は「貸出中 + アイドル + 確立中 + 後始末中 + 破棄中」の合計が
 //! `max_size` を超えないように管理する。
 
+use crate::batch::Batch;
 use crate::connection::{ConnectOptions, Connection};
 use crate::constants::transaction_status;
+use crate::converters::Value;
 use crate::error::{Error, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -1808,6 +1810,133 @@ impl Pool {
                 Error::operational("Timed out waiting for pooled connections to be released")
             })??;
         Ok(())
+    }
+
+    /// プールから接続を借りてサーバーとの疎通を確認する。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::ping`] を実行する。
+    /// 接続はこのメソッドの終了時にプールへ返却される。ping に失敗した接続は再利用せず、
+    /// [`PoolStat::discarded`] の [`PoolDiscardStat::ping_failed`] として破棄する。
+    /// ping の応答待ちにタイムアウトは設けない。
+    ///
+    /// 疎通を確認できた場合は `Ok(())` を返す。接続の取得に失敗した場合と、
+    /// ping が失敗した場合はエラーを返す。
+    pub async fn ping(&self) -> Result<()> {
+        let mut lease = self.acquire().await?;
+        match lease.connection_mut().ping().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // ping に失敗した接続は、プロトコル状態を問わず再利用しない。
+                // 応答待ちの接続もマネージャを経由して破棄される。
+                lease.discard_with_reason(DiscardReason::PingFailed);
+                Err(error)
+            }
+        }
+    }
+
+    /// プールの接続で SQL を実行し、影響を受けた行数を返す。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::execute`] を
+    /// `unbuffered = false` で実行する。接続はこのメソッドの終了時にプールへ返却される。
+    /// 実行に失敗した接続は、プロトコル状態が同期済みで再利用できる場合だけ返却し、
+    /// それ以外は破棄する。
+    ///
+    /// 接続の取得に失敗した場合、SQL の実行に失敗した場合、サーバーがエラーを返した
+    /// 場合はエラーを返す。
+    pub async fn execute(&self, sql: &str, args: &[Value]) -> Result<i64> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().execute(sql, args, false).await
+    }
+
+    /// プールの接続で SQL を実行し、すべての行を取得する。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::query_all`] を
+    /// 実行する。接続はこのメソッドの終了時にプールへ返却される。実行に失敗した接続は、
+    /// プロトコル状態が同期済みで再利用できる場合だけ返却し、それ以外は破棄する。
+    ///
+    /// すべての結果を受信して [`crate::row::Row`] のベクターで返す。0 行の場合は
+    /// 空のベクターを返す。接続の取得に失敗した場合、SQL の実行に失敗した場合、
+    /// サーバーがエラーを返した場合はエラーを返す。
+    pub async fn query_all(&self, sql: &str, args: &[Value]) -> Result<Vec<crate::row::Row>> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().query_all(sql, args).await
+    }
+
+    /// プールの接続で SQL を実行し、ちょうど 1 行を取得する。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::query_one`] を
+    /// 実行する。接続はこのメソッドの終了時にプールへ返却される。実行に失敗した接続は、
+    /// プロトコル状態が同期済みで再利用できる場合だけ返却し、それ以外は破棄する。
+    ///
+    /// 1 行を [`crate::row::Row`] で返す。接続の取得に失敗した場合、SQL の実行に
+    /// 失敗した場合、サーバーがエラーを返した場合、0 行または 2 行以上を返した場合は
+    /// エラーを返す。0 行を許す場合は [`Pool::query_opt`] を使う。
+    pub async fn query_one(&self, sql: &str, args: &[Value]) -> Result<crate::row::Row> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().query_one(sql, args).await
+    }
+
+    /// プールの接続で SQL を実行し、0 行または 1 行を取得する。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::query_opt`] を
+    /// 実行する。接続はこのメソッドの終了時にプールへ返却される。実行に失敗した接続は、
+    /// プロトコル状態が同期済みで再利用できる場合だけ返却し、それ以外は破棄する。
+    ///
+    /// 0 行の場合は `None`、1 行の場合は `Some(Row)` を返す。接続の取得に失敗した場合、
+    /// SQL の実行に失敗した場合、サーバーがエラーを返した場合、2 行以上を返した場合は
+    /// エラーを返す。
+    pub async fn query_opt(&self, sql: &str, args: &[Value]) -> Result<Option<crate::row::Row>> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().query_opt(sql, args).await
+    }
+
+    /// プールの接続でバッチクエリを実行する。
+    ///
+    /// 内部で [`Pool::acquire`] により接続を取得し、[`Connection::batch_execute`] を
+    /// 実行する。`batch` はこのメソッドが消費し、接続は終了時にプールへ返却される。
+    /// 実行に失敗した接続は、プロトコル状態が同期済みで再利用できる場合だけ返却し、
+    /// それ以外は破棄する。
+    ///
+    /// バッチ内のステートメントと同じ数の、ステートメントごとの影響行数またはエラーを
+    /// 返す。空のバッチには空のベクターを返す。ステートメント単位のエラーは `Ok` の
+    /// 中の `Err` として返し、後続のステートメントは実行されない。エラーがあった場合の
+    /// 変更の取り消しは [`Connection::batch_execute`] と同じである。
+    ///
+    /// 接続の取得に失敗した場合と、バッチの送信または応答の読み込みに失敗した場合は、
+    /// バッチ全体のエラーとして `Err` を返す。
+    pub async fn batch_execute(&self, batch: Batch) -> Result<Vec<Result<i64>>> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().batch_execute(batch).await
+    }
+
+    /// プールの接続で `COPY ... FROM STDIN` を実行し、データを取り込む。
+    ///
+    /// `sql` には `COPY ... FROM STDIN` 形式の SQL を渡す。`data` は COPY の行データ
+    /// (テキスト形式) 全体を渡す。内部で [`Pool::acquire`] により接続を
+    /// 取得し、[`Connection::copy_in`] を実行する。接続はこのメソッドの終了時に
+    /// プールへ返却される。実行に失敗した接続は、プロトコル状態が同期済みで再利用できる
+    /// 場合だけ返却し、それ以外は破棄する。
+    ///
+    /// 取り込んだ行数を返す。接続の取得に失敗した場合、SQL の実行に失敗した場合、
+    /// データの形式が不正な場合、サーバーがエラーを返した場合はエラーを返す。
+    pub async fn copy_in(&self, sql: &str, data: &[u8]) -> Result<i64> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().copy_in(sql, data).await
+    }
+
+    /// プールの接続で `COPY ... TO STDOUT` を実行し、すべてのデータを取得する。
+    ///
+    /// `sql` には `COPY ... TO STDOUT` 形式の SQL を渡す。内部で [`Pool::acquire`] により
+    /// 接続を取得し、[`Connection::copy_out`] を実行する。接続はこのメソッドの終了時に
+    /// プールへ返却される。実行に失敗した接続は、プロトコル状態が同期済みで再利用できる
+    /// 場合だけ返却し、それ以外は破棄する。
+    /// データ全体をメモリーに読み込むため、大きな結果には向かない。
+    ///
+    /// COPY のデータ全体を `Vec<u8>` で返す。接続の取得に失敗した場合、SQL の実行に
+    /// 失敗した場合、サーバーがエラーを返した場合はエラーを返す。
+    pub async fn copy_out(&self, sql: &str) -> Result<Vec<u8>> {
+        let mut lease = self.acquire().await?;
+        lease.connection_mut().copy_out(sql).await
     }
 }
 
