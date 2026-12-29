@@ -74,7 +74,7 @@ impl FromStr for ChannelBinding {
 
 /// 接続先に要求するセッション属性。
 ///
-/// libpq と pgx の `target_session_attrs` と同じ値を受け付ける。
+/// libpq の `target_session_attrs` と同じ値を受け付ける。
 /// 接続確立後にサーバーのセッション状態または復旧状態を確認し、条件に合わない
 /// 候補は破棄して次のアドレスを試す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
