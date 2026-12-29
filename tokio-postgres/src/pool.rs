@@ -901,6 +901,37 @@ impl ManagedConnection {
     }
 }
 
+/// 応答を待っている接続のキャンセル要求を、別タスクで送る。
+///
+/// プール停止後やタスク中断時は接続クローズの完了を待てないため、キャンセル要求の
+/// 送信だけを別タスクへ委ねる。呼び出し側はこの後で接続を即座に破棄するため、
+/// 遅れて届いたキャンセルが次の要求に当たることはない。送信に失敗しても、
+/// 接続の破棄は呼び出し側で続ける。
+fn spawn_cancel_request_for_busy_connection(conn: &Connection) {
+    if !conn.is_open() || !conn.is_busy() {
+        return;
+    }
+    let token = match conn.cancel_token() {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::debug!(error = %error, "Cannot cancel an abandoned pooled request");
+            return;
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(async move {
+                if let Err(error) = token.cancel().await {
+                    tracing::debug!(error = %error, "Failed to cancel an abandoned pooled request");
+                }
+            });
+        }
+        Err(_) => {
+            tracing::debug!("No Tokio runtime is available to cancel an abandoned pooled request");
+        }
+    }
+}
+
 /// `before_close` を呼んでから接続を物理クローズする。
 ///
 /// 接続確立・後始末の中断ガードと、停止中に返却された接続の破棄で
@@ -909,6 +940,9 @@ fn force_close_with_before_close(conn: &mut Connection, before_close: Option<&Be
     if let Some(hook) = before_close {
         hook(conn);
     }
+    // 応答待ちの接続では、サーバー側の処理を止めるためにキャンセル要求を送る。
+    // 接続のクローズを待てない経路なので、送信だけを別タスクに任せる。
+    spawn_cancel_request_for_busy_connection(conn);
     conn.force_close();
 }
 
@@ -2115,13 +2149,20 @@ impl PooledConnection {
         self.released = true;
         self.inner.lease_released();
         // 非同期コンテキスト外から返却するため、送信は同期で行う。
-        // チャネルは無制限なので、ここで失敗するのはプールが閉じた場合だけ。
+        // チャネルは無制限だが、マネージャが既に終了している場合は送信に失敗する。
         if let Err(error) = self.inner.request_tx.send(request) {
             // マネージャがいないため、この要求は処理されない。
-            // 貸出数は既に戻してあるので、貸出中の数もここで戻す。
-            // active を 0 にして待機者を起こす前に、要求が保持する接続を
-            // drop して物理クローズを先に終える。
-            drop(error.0);
+            // 要求が接続を保持している場合は、フックとキャンセル要求を通してから
+            // 接続を閉じる。貸出数は既に戻してあるので、貸出中の数もここで戻す。
+            match error.0 {
+                PoolRequest::Release {
+                    conn, delivered, ..
+                } => discard_managed_connection(&self.inner, conn, delivered),
+                PoolRequest::DiscardIdle { conn, .. } => {
+                    discard_managed_connection(&self.inner, conn, false);
+                }
+                _ => {}
+            }
             self.inner.shared.release_active();
             tracing::debug!("Failed to return a connection to the pool");
         }
@@ -2790,9 +2831,11 @@ impl PoolManager {
         let recycling = self.config.recycling.clone();
         let after_release = self.config.after_release.clone();
         let before_close = self.config.before_close.clone();
+        // タスクが一度も poll されずに中断されても、接続をフックなしで drop しない。
+        // ガードは async ブロックの外で作る。中で作ると、タスクを中断したときに
+        // async ブロックごと破棄されてガードが存在しなくなる。
+        let mut guard = CleanupConnectionGuard::new(conn, before_close);
         self.cleanups.spawn(async move {
-            // 停止処理でタスクが中断されても、接続をフックなしで drop しない。
-            let mut guard = CleanupConnectionGuard::new(conn, before_close);
             let outcome = async {
                 let conn = guard.connection_mut();
                 if rollback {

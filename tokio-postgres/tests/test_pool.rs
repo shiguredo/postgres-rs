@@ -3674,3 +3674,330 @@ mod convenience {
         pool.close().await.expect("プールの停止に失敗しました");
     }
 }
+
+mod stability {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    /// 複数タスクがプールのクエリ API を同時に使っても、取得と返却の会計が崩れず、
+    /// サーバーエラーの後も接続を再利用して処理を続けられることを確認する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_pool_queries_keep_accounting_consistent() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let max_size = 4;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 飽和時に Direct Handoff と高速取得の両方を通す。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let mut workers = Vec::new();
+        for worker in 0..8usize {
+            let pool = pool.clone();
+            workers.push(tokio::spawn(async move {
+                for iteration in 0..20usize {
+                    let value = i32::try_from(worker * 20 + iteration)
+                        .expect("クエリに渡す値が int4 の範囲に収まりません");
+                    let rows = pool
+                        .query_all("SELECT $1::int4", &[Value::Int4(value)])
+                        .await
+                        .expect("同時実行したクエリの実行に失敗しました");
+                    assert_eq!(rows.len(), 1, "クエリの行数が一致しません");
+                    assert_eq!(
+                        rows[0].get::<i32>(0).expect("値を取得できません"),
+                        value,
+                        "クエリの結果が一致しません"
+                    );
+
+                    // サーバーエラーになるクエリを混ぜ、失敗後も接続を再利用できることを確かめる。
+                    if (worker + iteration).is_multiple_of(5) {
+                        let result = pool.query_all("SELECT 1 / 0", &[]).await;
+                        assert!(result.is_err(), "ゼロ除算のクエリが成功しました");
+                    }
+                }
+            }));
+        }
+        for worker in workers {
+            tokio::time::timeout(Duration::from_secs(30), worker)
+                .await
+                .expect("プールを共有するクエリタスクが完了しませんでした")
+                .expect("プールを共有するクエリタスクが失敗しました");
+        }
+
+        // 返却と後始末が終わるまで待ち、静止状態の会計を検査する。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let stat = pool.stat().await.expect("統計の取得に失敗しました");
+            if stat.active == 0 && stat.cleaning == 0 && stat.closing == 0 {
+                assert_eq!(stat.waiting, 0, "未処理の待機者が残っています");
+                assert!(stat.total <= max_size, "接続数が最大接続数を超えています");
+                assert_eq!(
+                    stat.idle, stat.total,
+                    "静止状態でアイドルでない接続があります"
+                );
+                assert!(stat.idle >= 1, "再利用できるアイドル接続がありません");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "プールが静止状態になりませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 負荷の後も利用者が新しい操作を実行できる。
+        let row = pool
+            .query_one("SELECT 42::int4", &[])
+            .await
+            .expect("負荷後のクエリの実行に失敗しました");
+        assert_eq!(
+            row.get::<i32>(0).expect("値を取得できません"),
+            42,
+            "負荷後のクエリの結果が一致しません"
+        );
+        pool.close_with_timeout(Duration::from_secs(10))
+            .await
+            .expect("負荷後のプールの停止に失敗しました");
+    }
+
+    /// 停止時に待機中の取得要求がすべてエラーで解放され、貸出中の接続が返却されると
+    /// close_with_timeout が完了することを確認する。
+    #[tokio::test]
+    async fn test_close_unblocks_waiting_acquires() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let held = pool.acquire().await.expect("接続の取得に失敗しました");
+        let mut waiters = Vec::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            waiters.push(tokio::spawn(async move { pool.acquire().await }));
+        }
+        // すべての取得要求が待機キューに入るまで待つ。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let stat = pool.stat().await.expect("統計の取得に失敗しました");
+            if stat.waiting == 8 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "取得要求が待機状態になりませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 貸出中の接続を保持したまま停止し、待機者へ停止を通知させる。
+        tokio::time::timeout(Duration::from_secs(5), pool.close())
+            .await
+            .expect("停止が完了しませんでした")
+            .expect("プールの停止に失敗しました");
+        for waiter in waiters {
+            let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("停止後の待機タスクが完了しませんでした")
+                .expect("待機中の取得タスクが失敗しました");
+            assert!(result.is_err(), "停止後も待機中の取得が成功しました");
+        }
+
+        // 貸出中の接続を返却すると、すべての接続が閉じて停止が完了する。
+        drop(held);
+        pool.close_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("貸出中の接続の返却後の停止に失敗しました");
+    }
+
+    /// 停止中に実行中のクエリを破棄しても、キャンセル要求が送られ、
+    /// バックエンドが残らないことを確認する。
+    #[tokio::test]
+    async fn test_close_cancels_abandoned_query_during_shutdown() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = lease.backend_process_id();
+        let sql = "SELECT pg_sleep(30)";
+        let query = tokio::spawn(async move {
+            let mut lease = lease;
+            lease.query(sql, false).await
+        });
+
+        // クエリがサーバーで実際に始まるまで待つ。
+        let mut observer = helpers::connect(&options).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if helpers::backend_is_running(&mut observer, pid, sql).await {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "クエリの開始を確認できませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 貸出中の接続がクエリを実行している状態で停止する。
+        tokio::time::timeout(Duration::from_secs(5), pool.close())
+            .await
+            .expect("停止が完了しませんでした")
+            .expect("プールの停止に失敗しました");
+
+        // 停止後にクエリのタスクを中断し、貸出中の接続を破棄する。
+        query.abort();
+        let join_error = query
+            .await
+            .expect_err("中断したクエリのタスクが正常終了しました");
+        assert!(
+            join_error.is_cancelled(),
+            "中断したクエリのタスクがキャンセルではありません"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.close_with_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .expect("貸出中の接続の返却待ちが完了しませんでした")
+        .expect("貸出中の接続の返却後の停止に失敗しました");
+
+        // サーバー側のクエリがキャンセルされ、バックエンドが終了する。
+        helpers::wait_for_backend_exit(&mut observer, pid, Duration::from_secs(5)).await;
+    }
+
+    /// 停止時に後始末タスクが中断されても、実行中のクエリがキャンセルされ、
+    /// before_close が呼ばれることを確認する。
+    #[tokio::test]
+    async fn test_close_cancels_cleanup_query_during_shutdown() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let started = Arc::new(Semaphore::new(0));
+        let before_close_count = Arc::new(AtomicUsize::new(0));
+        let hook_started = Arc::clone(&started);
+        let recycling = RecyclingMethod::Custom(Arc::new(move |conn| {
+            let hook_started = Arc::clone(&hook_started);
+            Box::pin(async move {
+                // 後始末フックが開始したことをテストへ知らせる。
+                hook_started.add_permits(1);
+                conn.query("SELECT pg_sleep(30)", false).await?;
+                Ok(())
+            })
+        }));
+        let close_count = Arc::clone(&before_close_count);
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                before_close: Some(Arc::new(move |_conn: &mut Connection| {
+                    close_count.fetch_add(1, Ordering::SeqCst);
+                })),
+                recycling,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        let pid = lease.backend_process_id();
+        // 返却すると Custom の後始末フックが別タスクで開始する。
+        drop(lease);
+        let permit = tokio::time::timeout(Duration::from_secs(5), started.acquire())
+            .await
+            .expect("後始末フックの開始を待てませんでした")
+            .expect("後始末フックの開始通知を受け取れませんでした");
+        drop(permit);
+
+        // 後始末フックがクエリを実行していることを確認する。
+        let mut observer = helpers::connect(&options).await;
+        let sql = "SELECT pg_sleep(30)";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if helpers::backend_is_running(&mut observer, pid, sql).await {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "後始末フックのクエリ開始を確認できませんでした"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 後始末タスクを中断し、実行中のクエリをキャンセルさせる。
+        tokio::time::timeout(Duration::from_secs(5), pool.close())
+            .await
+            .expect("停止が完了しませんでした")
+            .expect("プールの停止に失敗しました");
+        helpers::wait_for_backend_exit(&mut observer, pid, Duration::from_secs(5)).await;
+        assert_eq!(
+            before_close_count.load(Ordering::SeqCst),
+            1,
+            "後始末タスクの中断時に before_close が呼ばれませんでした"
+        );
+    }
+
+    /// 返却後の後始末タスクが一度も poll されないまま停止しても、
+    /// before_close が呼ばれることを確認する。
+    #[tokio::test]
+    async fn test_before_close_is_called_when_cleanup_is_aborted_before_poll() {
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                // 返却時に後始末タスクを起動する既定の Clean を使う。
+                before_close: Some(Arc::new(move |_conn: &mut Connection| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let lease = pool.acquire().await.expect("接続の取得に失敗しました");
+        // 返却要求と停止要求を同じタスクから続けて送り、後始末タスクが poll される前に
+        // マネージャが停止する機会を作る。
+        drop(lease);
+        pool.close().await.expect("プールの停止に失敗しました");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "後始末タスクが poll されないまま中断されたときに before_close が呼ばれませんでした"
+        );
+    }
+}
