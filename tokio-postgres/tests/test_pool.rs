@@ -4060,6 +4060,42 @@ mod stability {
             .expect("後続の取得に失敗しました");
         drop(lease);
 
+        // 後続が try_acquire の場合も、チャネルに滞留している取得要求を追い越さない。
+        let held = pool.acquire().await.expect("接続の取得に失敗しました");
+        let mut earlier = Box::pin(pool.acquire());
+        poll_fn(|cx| {
+            assert!(
+                earlier.as_mut().poll(cx).is_pending(),
+                "枠がないのに接続を取得できました"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        let mut later_try = Box::pin(pool.try_acquire());
+        poll_fn(|cx| {
+            assert!(
+                later_try.as_mut().poll(cx).is_pending(),
+                "チャネルに滞留中の取得要求を try_acquire が追い越しました"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        let lease = tokio::time::timeout(Duration::from_secs(5), earlier)
+            .await
+            .expect("先着の取得が完了しませんでした")
+            .expect("先着の取得に失敗しました");
+        // 先着の取得が接続を保持している間に、後続の try_acquire の結果を確定させる。
+        let result = tokio::time::timeout(Duration::from_secs(5), later_try)
+            .await
+            .expect("後続の try_acquire が完了しませんでした")
+            .expect("後続の try_acquire が失敗しました");
+        assert!(
+            result.is_none(),
+            "先着の取得があるのに try_acquire が接続を取得しました"
+        );
+        drop(lease);
+
         pool.close_with_timeout(Duration::from_secs(5))
             .await
             .expect("プールの停止に失敗しました");
