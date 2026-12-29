@@ -113,7 +113,6 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 - Rust 1.95 以降が必要です
 - 対応 OS は Linux / macOS などの Unix 系 OS です。Windows には対応していません
 - 以下の例は tokio のマクロとマルチスレッドランタイムを使います
-- TLS と暗号処理には rustls と aws-lc-rs を使うため、OpenSSL は不要です
 
 ## 使い方
 
@@ -678,9 +677,6 @@ async fn main() {
 
 最大接続数の空きを待たずに取得する方法もあります。その場合、アイドル状態が長い接続でも生存確認は行いません。マネージャへの問い合わせと貸出前の検証は待ちます。生存確認を含めて取得する場合は、通常の取得を使うか貸出前の検証フックを設定します。
 
-設計上の保証と pgxpool / tokio-postgres との比較は
-[`docs/pool-design.md`](docs/pool-design.md) を参照してください。
-
 ```rust
 use shiguredo_tokio_postgres::connection::{ConnectOptions, SslMode};
 use shiguredo_tokio_postgres::cursor::Cursor;
@@ -811,16 +807,6 @@ let config = PoolConfig {
     ..PoolConfig::default()
 };
 ```
-
-## Agent Skills
-
-[Agent Skills](https://agentskills.io/) 形式のスキルを同梱しています。`gh skill install` コマンドで対応する AI エージェント (Claude Code、Cursor、GitHub Copilot、Gemini CLI など) にインストールでき、エージェントがこのライブラリの API と使い方を理解した上で支援できるようになります。
-
-```bash
-gh skill install shiguredo/postgres-rs shiguredo-tokio-postgres
-```
-
-スキルの内容は [`skills/shiguredo-tokio-postgres/SKILL.md`](skills/shiguredo-tokio-postgres/SKILL.md) を参照してください。
 
 ## ライセンス
 
