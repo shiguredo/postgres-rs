@@ -18,7 +18,7 @@ use shiguredo_postgres::connection::{AuthState, Connection as InnerConnection};
 // ドキュメントは sans I/O 実装側のものが引き継がれる。
 pub use shiguredo_postgres::connection::{
     ChannelBinding, ConnectOptions, Notification, PreparedStatement, QueryResult, RequireAuth,
-    SslMode, TlsVersion,
+    SslMode, TargetSessionAttrs, TlsVersion,
 };
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -402,6 +402,10 @@ impl Connection {
     /// TCP または Unix ドメインソケット接続、TLS ネゴシエーション (必要な場合)、
     /// 認証、ReadyForQuery の受信までを行う。
     ///
+    /// `target_session_attrs` が設定されている場合は、認証後にサーバーの属性を確認し、
+    /// 条件に合わない候補は飛ばして次のアドレスを試す。名前解決で複数のアドレスが
+    /// 見つかった場合は、この設定を明示しなければエラーにする。
+    ///
     /// `host` が `/` で始まる場合は Unix ドメインソケットとして扱う。
     /// ソケットファイルは libpq と同じく `<host>/.s.PGSQL.<port>` になる。
     /// Unix ドメインソケットは `SslMode::Disabled` を明示して使う。
@@ -423,7 +427,8 @@ impl Connection {
     /// `token_provider` は呼び出されるたびに新しいトークンを返す。
     /// 初回のトークンは `ConnectOptions::oauth_token` に設定する。
     /// `token_provider` が返したエラーは、そのまま呼び出し側へ返す。
-    /// `connect_timeout` はアドレスごとに適用し、同じアドレスへの張り直しもその期限に含める。
+    /// `connect_timeout` はアドレスごとに適用し、同じアドレスへの張り直しと
+    /// `target_session_attrs` の検証もその期限に含める。
     /// 期限切れで次のアドレスへ進む場合は、最後に取得したトークンから続ける。
     pub async fn connect_with_oauth<F, Fut>(
         options: ConnectOptions,
@@ -465,6 +470,7 @@ impl Connection {
         targets: Vec<ConnectTarget>,
         mut token_provider: Option<&mut OAuthTokenProvider>,
     ) -> Result<Self> {
+        ensure_target_session_attrs_for_targets(options, targets.len())?;
         let connect_timeout = options.connect_timeout;
         // PostgreSQL 19 文書 §32.1.2 Parameter Key Words の connect_timeout と同じく、
         // 期限は宛先ごとに適用し、ソケットの接続から認証の完了までを 1 つの期限で数える
@@ -477,21 +483,43 @@ impl Connection {
         // トークンの再取得の回数と最後に取得したトークンは、宛先をまたいで持ち越す。
         // 宛先ごとに戻すと、回数の上限が宛先の数だけ増え、拒否済みのトークンから
         // やり直すことになる。
+        // `prefer-standby` は、まずスタンバイだけを対象にした 1 回目の試行を行い、
+        // すべての候補が条件に合わなければ 2 回目に属性を検証せず接続する。
         let mut oauth = OAuthRetry::default();
         let mut last_error = None;
-        for target in targets {
-            let attempt =
-                Self::establish(options, &target, token_provider.as_deref_mut(), &mut oauth);
-            match timeout(connect_timeout, attempt).await {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(EstablishError::Unreachable(error))) => {
-                    tracing::debug!(target_address = %target, error = %error, "Connection target is unreachable");
-                    last_error = Some(error);
-                }
-                Ok(Err(EstablishError::Failed(error))) => return Err(error),
-                Err(_) => {
-                    tracing::debug!(target_address = %target, "Connection target timed out");
-                    last_error = Some(timed_out(&target, connect_timeout));
+        let passes = if options.target_session_attrs == Some(TargetSessionAttrs::PreferStandby) {
+            2
+        } else {
+            1
+        };
+        for pass in 0..passes {
+            for target in &targets {
+                let attempt = Self::establish(
+                    options,
+                    target,
+                    token_provider.as_deref_mut(),
+                    &mut oauth,
+                    pass,
+                );
+                match timeout(connect_timeout, attempt).await {
+                    Ok(Ok(conn)) => return Ok(conn),
+                    Ok(Err(EstablishError::Unreachable(error))) => {
+                        tracing::debug!(target_address = %target, error = %error, "Connection target is unreachable");
+                        last_error = Some(error);
+                    }
+                    Ok(Err(EstablishError::Failed(error))) => return Err(error),
+                    Ok(Err(EstablishError::TargetSessionAttrs(error))) => {
+                        tracing::debug!(
+                            target_address = %target,
+                            error = %error,
+                            "Connection target does not satisfy target_session_attrs"
+                        );
+                        last_error = Some(error);
+                    }
+                    Err(_) => {
+                        tracing::debug!(target_address = %target, "Connection target timed out");
+                        last_error = Some(timed_out(target, connect_timeout));
+                    }
                 }
             }
         }
@@ -505,6 +533,7 @@ impl Connection {
         target: &ConnectTarget,
         token_provider: Option<&mut OAuthTokenProvider>,
         oauth: &mut OAuthRetry,
+        pass: u8,
     ) -> std::result::Result<Self, EstablishError> {
         let stream = connect_target(target, options)
             .await
@@ -535,6 +564,16 @@ impl Connection {
         conn.authenticate(target, token_provider, oauth)
             .await
             .map_err(EstablishError::Failed)?;
+
+        // target_session_attrs が指定されている場合は、認証後にサーバーの属性を確認する。
+        // 条件に合わない候補は接続を閉じ、次の宛先を試す。
+        if let Some(attrs) =
+            target_session_attrs_for_pass(conn.inner.options().target_session_attrs, pass)
+            && let Err(error) = conn.validate_target_session_attrs(attrs).await
+        {
+            let _ = conn.close().await;
+            return Err(EstablishError::TargetSessionAttrs(error));
+        }
 
         tracing::info!(
             port = conn.inner.options().port,
@@ -597,6 +636,97 @@ impl Connection {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// 接続先のセッション属性を検証する。
+    ///
+    /// 認証と起動が完了した接続に対して、`target_session_attrs` の条件を確認する。
+    /// 条件に合わない場合は運用エラーを返し、呼び出し側は接続を閉じて次の候補を試す。
+    async fn validate_target_session_attrs(&mut self, attrs: TargetSessionAttrs) -> Result<()> {
+        match attrs {
+            TargetSessionAttrs::Any => Ok(()),
+            TargetSessionAttrs::PreferStandby => Err(Error::internal(
+                "target_session_attrs=prefer-standby was not resolved to a connection pass",
+            )),
+            TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly => {
+                let value = self
+                    .simple_query_single_value("SHOW transaction_read_only")
+                    .await?;
+                let read_only = match value {
+                    Value::Text(value) => value,
+                    other => {
+                        return Err(Error::internal(format!(
+                            "Unexpected transaction_read_only value: {other:?}"
+                        )));
+                    }
+                };
+                match (attrs, read_only.as_str()) {
+                    (TargetSessionAttrs::ReadWrite, "off")
+                    | (TargetSessionAttrs::ReadOnly, "on") => Ok(()),
+                    (TargetSessionAttrs::ReadWrite, "on") => Err(Error::operational(
+                        "target_session_attrs=read-write requires a read-write server, but transaction_read_only is on",
+                    )),
+                    (TargetSessionAttrs::ReadOnly, "off") => Err(Error::operational(
+                        "target_session_attrs=read-only requires a read-only server, but transaction_read_only is off",
+                    )),
+                    (_, other) => Err(Error::internal(format!(
+                        "Unexpected transaction_read_only value: {other:?}"
+                    ))),
+                }
+            }
+            TargetSessionAttrs::Primary | TargetSessionAttrs::Standby => {
+                let in_recovery = match self
+                    .simple_query_single_value("SELECT pg_is_in_recovery()")
+                    .await?
+                {
+                    Value::Bool(value) => value,
+                    other => {
+                        return Err(Error::internal(format!(
+                            "Unexpected pg_is_in_recovery() value: {other:?}"
+                        )));
+                    }
+                };
+                match (attrs, in_recovery) {
+                    (TargetSessionAttrs::Primary, false) | (TargetSessionAttrs::Standby, true) => {
+                        Ok(())
+                    }
+                    (TargetSessionAttrs::Primary, true) => Err(Error::operational(
+                        "target_session_attrs=primary requires a primary server, but pg_is_in_recovery() is true",
+                    )),
+                    (TargetSessionAttrs::Standby, false) => Err(Error::operational(
+                        "target_session_attrs=standby requires a standby server, but pg_is_in_recovery() is false",
+                    )),
+                    _ => Err(Error::internal(
+                        "Unexpected target_session_attrs validation state",
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 固定の SQL を単純クエリプロトコルで実行し、1 行 1 列の値を取り出す。
+    async fn simple_query_single_value(&mut self, sql: &str) -> Result<Value> {
+        self.query(sql, false).await?;
+        let (_, rows) = self.take_result_rows()?;
+        let mut rows = rows.into_iter();
+        let row = rows
+            .next()
+            .ok_or_else(|| Error::internal("Session attribute query returned no rows"))?;
+        if rows.next().is_some() {
+            return Err(Error::internal(
+                "Session attribute query returned multiple rows",
+            ));
+        }
+        let mut values = row.into_iter();
+        let value = values
+            .next()
+            .ok_or_else(|| Error::internal("Session attribute query returned no columns"))?;
+        if values.next().is_some() {
+            return Err(Error::internal(
+                "Session attribute query returned multiple columns",
+            ));
+        }
+        Ok(value)
     }
 
     /// 認証を 1 回試行する。
@@ -2093,6 +2223,8 @@ impl std::fmt::Display for ConnectTarget {
 enum EstablishError {
     /// 宛先のソケットに接続できなかった。別の宛先を試す余地がある。
     Unreachable(Error),
+    /// 接続先のセッション属性が要求に合わなかった。別の宛先を試す余地がある。
+    TargetSessionAttrs(Error),
     /// 接続後の手順が失敗した。宛先を変えても結果は変わらない。
     Failed(Error),
 }
@@ -2129,6 +2261,39 @@ async fn resolve_targets(options: &ConnectOptions) -> Result<Vec<ConnectTarget>>
         )));
     }
     Ok(targets)
+}
+
+/// 名前解決で複数のアドレスになった場合、属性検証なしのフォールバックを拒否する。
+///
+/// フォールバック先が書き込み可能なサーバーか読み取り専用のサーバーかを区別しないまま
+/// 接続すると、意図しないサーバーへ接続する危険がある。複数の候補がある場合は、
+/// `target_session_attrs` を明示することを求める。
+fn ensure_target_session_attrs_for_targets(
+    options: &ConnectOptions,
+    target_count: usize,
+) -> Result<()> {
+    if target_count > 1 && options.target_session_attrs.is_none() {
+        return Err(Error::interface(
+            "target_session_attrs must be specified when the host resolves to multiple addresses",
+        ));
+    }
+    Ok(())
+}
+
+/// 指定された接続試行で検証すべきセッション属性を返す。
+///
+/// `prefer-standby` は 1 回目の試行でスタンバイを要求し、2 回目の試行では属性を
+/// 検証せずに接続する。
+fn target_session_attrs_for_pass(
+    attrs: Option<TargetSessionAttrs>,
+    pass: u8,
+) -> Option<TargetSessionAttrs> {
+    match (attrs, pass) {
+        (Some(TargetSessionAttrs::PreferStandby), 0) => Some(TargetSessionAttrs::Standby),
+        (Some(TargetSessionAttrs::PreferStandby), _) => None,
+        (Some(TargetSessionAttrs::Any), _) | (None, _) => None,
+        (Some(attrs), _) => Some(attrs),
+    }
 }
 
 /// 宛先へのストリームを確立する。
@@ -2432,6 +2597,8 @@ mod tests {
             user: "postgres".into(),
             ssl_mode: SslMode::Disabled,
             connect_timeout: Duration::from_millis(300),
+            // 複数の宛先を試すテストなので、属性を検証せずにフォールバックすることを明示する。
+            target_session_attrs: Some(TargetSessionAttrs::Any),
             ..ConnectOptions::default()
         }
     }
@@ -2498,6 +2665,82 @@ mod tests {
             error.message().contains(&refused.to_string())
                 && !error.message().contains("Timed out"),
             "最後の宛先の拒否のエラーを返していません: {error}"
+        );
+    }
+
+    /// 複数の宛先がある場合は target_session_attrs の明示を要求し、
+    /// 単一の宛先または属性を明示した場合は許可することを確認する。
+    #[test]
+    fn test_multiple_targets_require_target_session_attrs() {
+        let mut options = short_timeout_options();
+        options.target_session_attrs = None;
+        let error = ensure_target_session_attrs_for_targets(&options, 2)
+            .expect_err("複数の宛先で属性未指定を受理しました");
+        assert!(
+            error.message().contains("target_session_attrs"),
+            "案内にキー名が含まれていません: {error}"
+        );
+        ensure_target_session_attrs_for_targets(&options, 1)
+            .expect("単一の宛先で属性未指定を拒否しました");
+
+        options.target_session_attrs = Some(TargetSessionAttrs::Any);
+        ensure_target_session_attrs_for_targets(&options, 2)
+            .expect("属性を明示した複数の宛先を拒否しました");
+    }
+
+    /// 複数の宛先で属性未指定の接続要求が、ソケット接続を試みる前に拒否されることを確認する。
+    #[tokio::test]
+    async fn test_connect_targets_requires_target_session_attrs_for_multiple_targets() {
+        let mut options = short_timeout_options();
+        options.target_session_attrs = None;
+        let first = refused_target().await;
+        let second = refused_target().await;
+        let Err(error) = Connection::connect_targets(&options, vec![first, second], None).await
+        else {
+            panic!("複数の宛先で属性未指定の接続を受理しました");
+        };
+        assert!(
+            matches!(error, Error::InterfaceError { .. }),
+            "属性未指定のエラーが InterfaceError ではありません: {error:?}"
+        );
+        assert!(
+            error.message().contains("target_session_attrs"),
+            "属性未指定の案内にキー名が含まれていません: {error}"
+        );
+    }
+
+    /// prefer-standby は 1 回目だけ standby を要求し、2 回目は属性を検証しないことを確認する。
+    #[test]
+    fn test_target_session_attrs_for_pass() {
+        assert_eq!(
+            target_session_attrs_for_pass(Some(TargetSessionAttrs::PreferStandby), 0),
+            Some(TargetSessionAttrs::Standby),
+            "prefer-standby の 1 回目が standby ではありません"
+        );
+        assert_eq!(
+            target_session_attrs_for_pass(Some(TargetSessionAttrs::PreferStandby), 1),
+            None,
+            "prefer-standby の 2 回目で属性を要求しています"
+        );
+        assert_eq!(
+            target_session_attrs_for_pass(Some(TargetSessionAttrs::ReadWrite), 0),
+            Some(TargetSessionAttrs::ReadWrite),
+            "read-write の検証対象が一致しません"
+        );
+        assert_eq!(
+            target_session_attrs_for_pass(Some(TargetSessionAttrs::ReadWrite), 1),
+            Some(TargetSessionAttrs::ReadWrite),
+            "read-write の検証対象が一致しません"
+        );
+        assert_eq!(
+            target_session_attrs_for_pass(Some(TargetSessionAttrs::Any), 0),
+            None,
+            "any で属性を検証しています"
+        );
+        assert_eq!(
+            target_session_attrs_for_pass(None, 0),
+            None,
+            "未指定で属性を検証しています"
         );
     }
 

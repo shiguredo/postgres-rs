@@ -14,6 +14,7 @@ tokio 上で動作する PostgreSQL クライアント。プロトコルは Sans
 - **テキスト形式**: プロトコル 3.0 で、パラメーターと結果はすべてテキスト形式でやり取りする
 - **行の復号の前提を守る**: `client_encoding=UTF8` と `DateStyle=ISO` を起動時に固定し、変更を通知された接続はエラーにして閉じる
 - **MD5 認証には対応しない**: SCRAM-SHA-256、OAUTHBEARER、ローカル開発接続での平文パスワード、認証の省略に応じる
+- **接続先の属性を検証する**: 名前解決で複数のアドレスが見つかる場合は `target_session_attrs` の明示を求め、条件に合わないサーバーを飛ばす
 
 ## バージョン情報
 
@@ -46,7 +47,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 
 | モジュール | 主な型 |
 | --- | --- |
-| `connection` | `Connection`, `ConnectOptions`, `SslMode`, `TlsVersion`, `CancelToken`, `PreparedStatement`, `Notification`, `QueryResult` |
+| `connection` | `Connection`, `ConnectOptions`, `SslMode`, `TlsVersion`, `TargetSessionAttrs`, `CancelToken`, `PreparedStatement`, `Notification`, `QueryResult` |
 | `row` | `Row` |
 | `cursor` | `Cursor`, `DictCursor` |
 | `transaction` | `Transaction`, `TxOptions`, `IsolationLevel` |
@@ -64,14 +65,14 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 
 | フィールド | 既定値 | 説明 |
 | --- | --- | --- |
-| `host` | `"localhost"` | ホスト名、IP アドレス、または `/` で始まる Unix ドメインソケットのディレクトリ |
+| `host` | `"localhost"` | ホスト名、IP アドレス、または `/` で始まる Unix ドメインソケットのディレクトリ。カンマ区切りの複数ホストは指定できない |
 | `port` | `5432` | ポート番号 |
 | `user` / `password` | 空 | ユーザー名とパスワード (`Vec<u8>`) |
 | `database` | `None` | `None` はユーザー名と同じ名前のデータベース |
 | `application_name` | `None` | サーバーに通知するアプリケーション名 |
 | `options` | `None` | 起動時のコマンドラインオプション (`-c search_path=app` など)。そのまま送る |
 | `runtime_params` | 空 | 起動時に送る追加の設定 (`search_path` など)。`options` より後に処理される |
-| `connect_timeout` | 10 秒 | 接続確立のタイムアウト。ソケットの接続から認証の完了までを、解決したアドレスごとに数え直す。名前解決にも同じ長さの期限を別に適用する。`0` と 1 年以上は指定できない |
+| `connect_timeout` | 10 秒 | 接続確立のタイムアウト。ソケットの接続から認証と接続先の属性検証の完了までを、解決したアドレスごとに数え直す。名前解決にも同じ長さの期限を別に適用する。`0` と 1 年以上は指定できない |
 | `ssl_mode` | `SslMode::VerifyFull` | `Disabled` / `Required` / `VerifyCa` / `VerifyFull` |
 | `ssl_ca` / `ssl_cert` / `ssl_key` | `None` | CA 証明書、クライアント証明書、クライアント秘密鍵のファイルパス。`ssl_ca` に `system` を指定すると OS の信頼ストアを使う (`verify-full` でのみ使える) |
 | `ssl_min_protocol_version` | `TlsVersion::Tls12` | TLS の最小バージョン |
@@ -79,6 +80,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `ssl_sni` | `true` | SNI で接続先のホスト名を送るか (IP アドレスの場合は送らない) |
 | `channel_binding` | `ChannelBinding::Prefer` | `Disable` / `Prefer` / `Require`。TLS 接続の SCRAM でチャネルバインディングを使う方針 |
 | `require_auth` | 空 (すべて許可) | サーバーに要求する認証方式。`scram-sha-256` や `!password` などを指定する。`!password` は認証を必須にしない |
+| `target_session_attrs` | `None` | `Any` / `ReadWrite` / `ReadOnly` / `Primary` / `Standby` / `PreferStandby`。名前解決で複数アドレスになった場合は明示が必要。`PreferStandby` は standby を優先し、なければ他を使う |
 | `keepalives` | `true` | TCP キープアライブを使うか |
 | `keepalives_idle` / `keepalives_interval` | `None` | キープアライブの無通信時間と再送間隔 (1 秒以上の秒単位)。`None` は OS の既定値 |
 | `keepalives_count` | `None` | 切断と判断するまでの回数。`None` は OS の既定値 |
@@ -89,9 +91,11 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 | `max_notice_queue` | `1024` | 保持する NOTICE の上限。超えた場合は古いものから捨てる |
 | `max_notification_queue` | `4096` | 保持する非同期通知の上限。超えた場合は古いものから捨てる |
 
-接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `channel_binding` / `require_auth` / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`target_session_attrs`、`hostaddr` など) はエラーになる。
+接続文字列と URL のクエリ文字列で使えるキー: `host` / `port` / `dbname` / `database` / `user` / `password` / `application_name` / `options` / `connect_timeout` (秒) / `sslmode` / `sslrootcert` / `sslcert` / `sslkey` / `sslsni` (`0` / `1`) / `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1.2` / `TLSv1.3`) / `channel_binding` / `require_auth` / `target_session_attrs` / `keepalives` (`0` は無効) / `keepalives_idle` (秒) / `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。キープアライブの調整値と `tcp_user_timeout` の `0` は OS の既定値を表す。ほかのキー (`hostaddr` など) はエラーになる。
 
 信頼できない接続文字列を扱う場合は、`ConnectOptions::from_conninfo_with_allowed_keys` または `ConnectOptions::from_url_with_allowed_keys` で許可するキーを制限できる。空の許可リストはすべてのキーを拒否する。
+
+名前解決で複数のアドレスが見つかる場合は、フォールバック先の属性を検証できないため、`target_session_attrs` を明示しなければ接続を拒否する。`localhost` が IPv4 と IPv6 の両方に解決される場合や、カンマを含まないホスト名が複数の A / AAAA レコードを持つ場合も対象である。`target_session_attrs=any` を明示した場合だけ、属性を検証せずに最初に接続できた候補を使う。
 
 `sslmode=disable` は平文接続を明示する指定。ローカル以外のホストへ接続すると、通信が暗号化されず接続先の身元も検証されない。接続時には警告ログを出す。
 

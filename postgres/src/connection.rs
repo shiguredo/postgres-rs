@@ -72,6 +72,59 @@ impl FromStr for ChannelBinding {
     }
 }
 
+/// 接続先に要求するセッション属性。
+///
+/// libpq と pgx の `target_session_attrs` と同じ値を受け付ける。
+/// 接続確立後にサーバーのセッション状態または復旧状態を確認し、条件に合わない
+/// 候補は破棄して次のアドレスを試す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSessionAttrs {
+    /// 属性を検証しない。
+    ///
+    /// 名前解決で複数のアドレスが見つかった場合も、接続できた最初の候補を使う。
+    Any,
+    /// 書き込み可能なサーバーを要求する。
+    ///
+    /// `SHOW transaction_read_only` が `off` の接続だけを使う。読み取り専用の
+    /// サーバーや、既定のトランザクションが読み取り専用のセッションは拒否する。
+    ReadWrite,
+    /// 読み取り専用のサーバーを要求する。
+    ///
+    /// `SHOW transaction_read_only` が `on` の接続だけを使う。
+    ReadOnly,
+    /// プライマリを要求する。
+    ///
+    /// `SELECT pg_is_in_recovery()` が偽の接続だけを使う。
+    Primary,
+    /// スタンバイを要求する。
+    ///
+    /// `SELECT pg_is_in_recovery()` が真の接続だけを使う。
+    Standby,
+    /// スタンバイを優先し、スタンバイに接続できなければ任意のサーバーを使う。
+    ///
+    /// 1 回目の試行ではスタンバイだけを対象にし、すべての候補が条件に合わなかった場合は
+    /// 2 回目に属性を検証せず接続する。
+    PreferStandby,
+}
+
+impl FromStr for TargetSessionAttrs {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "any" => Ok(Self::Any),
+            "read-write" => Ok(Self::ReadWrite),
+            "read-only" => Ok(Self::ReadOnly),
+            "primary" => Ok(Self::Primary),
+            "standby" => Ok(Self::Standby),
+            "prefer-standby" => Ok(Self::PreferStandby),
+            _ => Err(Error::interface(
+                "Unsupported target_session_attrs; use any, read-write, read-only, primary, standby, or prefer-standby",
+            )),
+        }
+    }
+}
+
 /// 認証方式の要件。
 ///
 /// 空文字列は libpq と同じくすべての認証方式を許可する。
@@ -206,6 +259,10 @@ impl FromStr for RequireAuth {
 #[derive(Clone)]
 pub struct ConnectOptions {
     /// 接続先のホスト名または Unix ドメインソケットのディレクトリパス。
+    ///
+    /// カンマ区切りの複数ホストは指定できない。1 つの名前が複数のアドレスに解決され、
+    /// フォールバックし得る場合は、[`ConnectOptions::target_session_attrs`] を明示する
+    /// 必要がある。
     pub host: String,
     /// 接続先のポート番号。
     pub port: u16,
@@ -220,7 +277,8 @@ pub struct ConnectOptions {
     /// 接続確立のタイムアウト。
     ///
     /// 0 より大きく 1 年未満でなければならない。tokio のクライアントは、ソケットの接続から
-    /// 認証の完了までを解決したアドレスごとに数え直し、名前解決にも同じ長さの期限を別に適用する。
+    /// 認証と接続先の属性検証の完了までを解決したアドレスごとに数え直し、名前解決にも
+    /// 同じ長さの期限を別に適用する。
     pub connect_timeout: Duration,
     /// SSL 接続モード。
     pub ssl_mode: SslMode,
@@ -282,6 +340,14 @@ pub struct ConnectOptions {
     /// 空の [`RequireAuth::default`] は従来どおりすべての認証方式を許可する。
     /// `scram-sha-256` を指定すると、サーバーが認証を省略した接続も拒否する。
     pub require_auth: RequireAuth,
+    /// 接続先に要求するセッション属性。
+    ///
+    /// `None` の場合は属性を検証しない。ただし、名前解決で複数のアドレスが見つかった場合は、
+    /// フォールバック先のサーバーを検証できないため、この設定を明示しないと接続を拒否する。
+    /// 明示的に [`TargetSessionAttrs::Any`] を指定した場合は、属性を検証せずに接続できる
+    /// 最初の候補を使う。`prefer-standby` は、まずスタンバイだけを試し、見つからなければ
+    /// 任意のサーバーを試す。
+    pub target_session_attrs: Option<TargetSessionAttrs>,
     /// OAuth のアクセストークン。
     ///
     /// サーバーが OAUTHBEARER メカニズムを提供している場合に使う。
@@ -333,6 +399,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("ssl_sni", &self.ssl_sni)
             .field("channel_binding", &self.channel_binding)
             .field("require_auth", &self.require_auth)
+            .field("target_session_attrs", &self.target_session_attrs)
             .field("keepalives", &self.keepalives)
             .field("keepalives_idle", &self.keepalives_idle)
             .field("keepalives_interval", &self.keepalives_interval)
@@ -372,6 +439,7 @@ impl Default for ConnectOptions {
             ssl_sni: true,
             channel_binding: ChannelBinding::Prefer,
             require_auth: RequireAuth::default(),
+            target_session_attrs: None,
             oauth_token: None,
             runtime_params: Vec::new(),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -619,6 +687,8 @@ impl ConnectOptions {
     /// `keepalives` (0 は無効、それ以外は有効) / `keepalives_idle` (秒) /
     /// `keepalives_interval` (秒) / `keepalives_count` / `tcp_user_timeout` (ミリ秒)。
     /// `channel_binding` (`disable` / `prefer` / `require`) と `require_auth` も指定できる。
+    /// `target_session_attrs` (`any` / `read-write` / `read-only` / `primary` / `standby` /
+    /// `prefer-standby`) も指定できる。
     /// キープアライブの調整値と `tcp_user_timeout` の 0 は OS の既定値を表す。
     /// 未対応のキーは黙って無視せずエラーにする。
     /// `options` (起動時のコマンドラインオプション) も指定できる。
@@ -755,6 +825,9 @@ impl ConnectOptions {
             "sslmode" => self.ssl_mode = SslMode::from_str(&value)?,
             "channel_binding" => self.channel_binding = ChannelBinding::from_str(&value)?,
             "require_auth" => self.require_auth = RequireAuth::parse(&value)?,
+            "target_session_attrs" => {
+                self.target_session_attrs = Some(TargetSessionAttrs::from_str(&value)?)
+            }
             "sslrootcert" => self.ssl_ca = Some(value),
             "sslcert" => self.ssl_cert = Some(value),
             "sslkey" => self.ssl_key = Some(value),
@@ -3293,6 +3366,66 @@ mod tests {
                 "不正な require_auth を受理しました: {invalid}"
             );
         }
+    }
+
+    /// target_session_attrs の解析とキー許可リストを検証する。
+    #[test]
+    fn test_target_session_attrs() {
+        assert_eq!(
+            ConnectOptions::default().target_session_attrs,
+            None,
+            "target_session_attrs の既定値が未指定ではありません"
+        );
+        for (text, expected) in [
+            ("any", TargetSessionAttrs::Any),
+            ("read-write", TargetSessionAttrs::ReadWrite),
+            ("read-only", TargetSessionAttrs::ReadOnly),
+            ("primary", TargetSessionAttrs::Primary),
+            ("standby", TargetSessionAttrs::Standby),
+            ("prefer-standby", TargetSessionAttrs::PreferStandby),
+        ] {
+            let options = ConnectOptions::from_conninfo(&format!("target_session_attrs={text}"))
+                .expect("target_session_attrs を読めません");
+            assert_eq!(
+                options.target_session_attrs,
+                Some(expected),
+                "target_session_attrs の値が一致しません: {text}"
+            );
+        }
+        let url = ConnectOptions::from_url("postgres://host?target_session_attrs=read-only")
+            .expect("URL の target_session_attrs を読めません");
+        assert_eq!(
+            url.target_session_attrs,
+            Some(TargetSessionAttrs::ReadOnly),
+            "URL の target_session_attrs の値が一致しません"
+        );
+        for invalid in ["", "unknown", "read_write", "READ-WRITE"] {
+            assert!(
+                ConnectOptions::from_conninfo(&format!("target_session_attrs={invalid}")).is_err(),
+                "不正な target_session_attrs を受理しました: {invalid:?}"
+            );
+        }
+
+        let allowed = ConnectOptions::from_conninfo_with_allowed_keys(
+            "host=db target_session_attrs=any",
+            &["host", "target_session_attrs"],
+        )
+        .expect("許可した target_session_attrs を読めません");
+        assert_eq!(allowed.target_session_attrs, Some(TargetSessionAttrs::Any));
+        assert!(
+            ConnectOptions::from_conninfo_with_allowed_keys(
+                "host=db target_session_attrs=any",
+                &["host"],
+            )
+            .is_err(),
+            "許可していない target_session_attrs を受理しました"
+        );
+        let url = ConnectOptions::from_url_with_allowed_keys(
+            "postgres://host/db?target_session_attrs=primary",
+            &["host", "database", "target_session_attrs"],
+        )
+        .expect("許可した URL の target_session_attrs を読めません");
+        assert_eq!(url.target_session_attrs, Some(TargetSessionAttrs::Primary));
     }
 
     /// 接続文字列のキー許可リストを検証する。

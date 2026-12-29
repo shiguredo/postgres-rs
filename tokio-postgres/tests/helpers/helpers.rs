@@ -13,7 +13,9 @@ use shiguredo_container::core::wait::LogWaitStrategy;
 use shiguredo_container::{
     AsyncRunner, ContainerAsync, ContainerRequest, GenericImage, ImageExt, WaitFor,
 };
-use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection, SslMode};
+use shiguredo_tokio_postgres::connection::{
+    ConnectOptions, Connection, SslMode, TargetSessionAttrs,
+};
 use shiguredo_tokio_postgres::converters::Value;
 use shiguredo_tokio_postgres::pool::{Pool, PoolConfig};
 use std::time::Duration;
@@ -95,6 +97,7 @@ fn external_postgres_options() -> Option<ConnectOptions> {
         // 応答しない接続でテストが長く止まらないよう、認証タイムアウトを短くする。
         connect_timeout: Duration::from_secs(5),
         ssl_mode: SslMode::Disabled,
+        target_session_attrs: Some(TargetSessionAttrs::Any),
         ..Default::default()
     })
 }
@@ -140,6 +143,7 @@ pub async fn build_postgres_options() -> (ConnectOptions, Option<ContainerAsync<
         // 応答しない接続でテストが長く止まらないよう、認証タイムアウトを短くする。
         connect_timeout: Duration::from_secs(5),
         ssl_mode: SslMode::Disabled,
+        target_session_attrs: Some(TargetSessionAttrs::Any),
         ..Default::default()
     };
     (options, Some(node))

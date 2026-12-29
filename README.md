@@ -69,6 +69,7 @@ PostgreSQL 16 / 17 / 18 / 19 で動作を確認しています。
   - 起動パラメーター
   - 起動時のコマンドラインオプション (接続文字列と URL でも指定できる)
   - TCP キープアライブ (既定で有効) と送信タイムアウト
+  - 接続先の属性検証
 - 認証
   - SCRAM-SHA-256
   - SCRAM-SHA-256-PLUS (チャネルバインディング)
@@ -195,19 +196,42 @@ let options = ConnectOptions::from_conninfo_with_allowed_keys(
 | `user` / `password` | ユーザー名とパスワード |
 | `application_name` | サーバーに通知するアプリケーション名 |
 | `options` | 起動時のコマンドラインオプション (`-c search_path=app` など) |
-| `connect_timeout` | 接続確立のタイムアウト (秒)。既定は 10。ソケットの接続から認証の完了までを通して数える。`0` (無期限) は指定できない |
+| `connect_timeout` | 接続確立のタイムアウト (秒)。既定は 10。ソケットの接続から認証と接続先の属性検証の完了までを通して数える。`0` (無期限) は指定できない |
 | `sslmode` | `verify-full` (既定) / `verify-ca` / `require` / `disable` |
 | `sslrootcert` / `sslcert` / `sslkey` | CA 証明書、クライアント証明書、クライアント秘密鍵のファイルパス |
 | `sslsni` | SNI を送るか (`1` は送る、`0` は送らない)。既定は `1` |
 | `ssl_min_protocol_version` / `ssl_max_protocol_version` | `TLSv1.2` / `TLSv1.3`。既定の最小は `TLSv1.2` |
 | `channel_binding` | SCRAM 認証でチャネルバインディングを使う方針 (`disable` / `prefer` / `require`)。既定は `prefer` |
 | `require_auth` | サーバーに要求する認証方式 (`scram-sha-256`、`oauth`、`none` などと `!` による否定指定)。空の場合はすべての方式を許可する |
+| `target_session_attrs` | 接続先の属性 (`any` / `read-write` / `read-only` / `primary` / `standby` / `prefer-standby`)。名前解決で複数のアドレスが見つかる場合は指定が必要 |
 | `keepalives` | TCP キープアライブを使うか (`0` は使わない)。既定は使う |
 | `keepalives_idle` / `keepalives_interval` | キープアライブの無通信時間と再送間隔 (秒)。`0` は OS の既定値 |
 | `keepalives_count` | 切断と判断するまでに失ってよいキープアライブの数。`0` は OS の既定値 |
 | `tcp_user_timeout` | 送信データの確認応答を待つ上限 (ミリ秒)。`0` は OS の既定値。Linux と Android のみ |
 
 認証方式の要件は libpq と同じ方式名を受け付けますが、この実装が実際に完了できるのは SCRAM-SHA-256、検証済み TLS での OAUTHBEARER、ローカル開発接続での平文パスワード、認証省略だけです。それ以外の方式だけを要求する設定では接続は失敗します。
+
+ホスト名が複数のアドレスに解決される場合は、解決された順に接続を試みます。到達できないアドレスと、接続の期限内に認証まで完了しないアドレスは飛ばして次を試します。期限はアドレスごとに数え直します。サーバーが認証の失敗などを返した場合は、ほかのアドレスを試さずにそのエラーを返します。複数のアドレスが見つかる場合は、次に説明する接続先の属性を指定しなければ接続を拒否します。
+
+パスワードを使う認証を求められたときにパスワードが空の場合は、サーバーへ送らずにエラーを返します。
+
+### 接続先の属性
+
+名前解決で複数のアドレスが見つかる場合は、フォールバック先の属性を検証するため、値を明示しなければ接続を拒否します。`localhost` のように IPv4 と IPv6 の両方に解決される名前も対象です。アドレスが 1 つだけなら未指定でも接続できます。
+
+書き込み可能なサーバーだけを使う例です。
+
+```rust
+use shiguredo_tokio_postgres::connection::ConnectOptions;
+
+let options = ConnectOptions::from_conninfo(
+    "host=db.example.com dbname=mydb user=app sslmode=verify-full \
+     target_session_attrs=read-write",
+)
+.expect("接続文字列の解析に失敗しました");
+```
+
+`read-write` は書き込み可能なサーバーだけを使い、`read-only` は読み取り専用のサーバーだけを使います。`primary` と `standby` はプライマリとスタンバイを限定し、`prefer-standby` はスタンバイを優先して、見つからなければほかのサーバーを使います。`any` は属性を検証せず、最初に接続できた候補を使います。条件に合わない候補は破棄して次を試します。
 
 ### プリペアドステートメント
 
@@ -333,10 +357,6 @@ async fn main() {
 | `macaddr` / `macaddr8` | `MacAddr` / `MacAddr8` | `[u8; 6]` / `[u8; 8]` |
 | 配列 | `Array` | `Vec<T>` / `Vec<Option<T>>` (多次元は入れ子の `Vec`) |
 | それ以外 | `Text` | `String` |
-
-ホスト名が複数のアドレスに解決される場合は、解決された順に接続を試みます。到達できないアドレスと、接続の期限内に認証まで完了しないアドレスは飛ばして次を試します。期限はアドレスごとに数え直します。サーバーが認証の失敗などを返した場合は、ほかのアドレスを試さずにそのエラーを返します。
-
-パスワードを使う認証を求められたときにパスワードが空の場合は、サーバーへ送らずにエラーを返します。
 
 ### トランザクション
 
@@ -543,7 +563,8 @@ use shiguredo_tokio_postgres::connection::{ConnectOptions, Connection};
 async fn main() {
     let options = ConnectOptions::from_conninfo(
         "host=db.example.com dbname=mydb user=app \
-         sslrootcert=/etc/tokio-postgres/ca.pem sslcert=/etc/tokio-postgres/client.pem sslkey=/etc/tokio-postgres/client.key",
+         sslrootcert=/etc/tokio-postgres/ca.pem sslcert=/etc/tokio-postgres/client.pem \
+         sslkey=/etc/tokio-postgres/client.key target_session_attrs=read-write",
     )
     .expect("接続文字列の解析に失敗しました");
     let mut conn = Connection::connect(options).await.expect("接続に失敗しました");
@@ -584,7 +605,8 @@ async fn main() {
     let options = ConnectOptions::from_conninfo(
         // TLS 接続で SCRAM-SHA-256-PLUS を必須にし、認証方式は SCRAM に限定する
         "host=db.example.com dbname=mydb user=app sslmode=verify-full \
-         channel_binding=require require_auth=scram-sha-256",
+         channel_binding=require require_auth=scram-sha-256 \
+         target_session_attrs=read-write",
     )
     .expect("接続文字列の解析に失敗しました");
     let mut conn = Connection::connect(options).await.expect("接続に失敗しました");
@@ -604,7 +626,9 @@ async fn main() {
     // 静的なトークンで接続する場合。
     let options = ConnectOptions {
         oauth_token: Some("access-token".to_string()),
-        ..ConnectOptions::from_url("postgres://user@db.example.com/mydb?sslmode=verify-full")
+        ..ConnectOptions::from_url(
+            "postgres://user@db.example.com/mydb?sslmode=verify-full&target_session_attrs=read-write",
+        )
             .expect("接続文字列の解析に失敗しました")
     };
     let mut conn = Connection::connect(options).await.expect("接続に失敗しました");
@@ -614,7 +638,9 @@ async fn main() {
     // トークンが拒否されたときに新しいトークンを取得して再接続する。
     let options = ConnectOptions {
         oauth_token: Some("initial-token".to_string()),
-        ..ConnectOptions::from_url("postgres://user@db.example.com/mydb?sslmode=verify-full")
+        ..ConnectOptions::from_url(
+            "postgres://user@db.example.com/mydb?sslmode=verify-full&target_session_attrs=read-write",
+        )
             .expect("接続文字列の解析に失敗しました")
     };
     let mut conn = Connection::connect_with_oauth(options, || {
