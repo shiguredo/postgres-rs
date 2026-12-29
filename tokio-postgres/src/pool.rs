@@ -351,6 +351,12 @@ struct IdleState {
     /// ディスパッチはマネージャの同期処理の中だけで行われ、同時に 1 人までである。
     /// 接続の確立を依頼した待機者は貸出枠を確保済みなので、追い越されない。
     dispatching: usize,
+    /// マネージャのチャネルへ送信済みで、まだ処理されていない `acquire` の取得要求の数。
+    ///
+    /// マネージャが要求を受け取って待機者キューへ入れるか、取得を割り当てるか、
+    /// キャンセルを処理するまで数える。この間も高速経路と Direct Handoff を
+    /// 止め、待機者キューの外にある先行要求を追い越さないようにする。
+    pending_acquires: usize,
 }
 
 impl IdleState {
@@ -359,13 +365,15 @@ impl IdleState {
             connections,
             waiters: VecDeque::new(),
             dispatching: 0,
+            pending_acquires: 0,
         }
     }
 
     /// アイドル接続の高速経路を使ってよいかどうか。
     ///
-    /// 待機キューに要求がある間と、マネージャが取り出した待機者を処理している間は、
-    /// 待機者を追い越すことになるため使わない。
+    /// 待機キューに要求がある間、マネージャが取り出した待機者を処理している間、
+    /// マネージャのチャネルへ送った `acquire` の取得要求がまだ処理されていない間は、
+    /// 先行する要求を追い越すことになるため使わない。
     fn can_use_fast_path(&self) -> bool {
         // 待機者数は `waiters` の長さを正とし、別のカウンタに複製しない。
         // キュー操作のたびに 2 つの値を同期させる必要がなくなり、
@@ -399,13 +407,33 @@ impl IdleState {
     /// マネージャが待機者を取り出して処理している間は、先頭の待機者が
     /// キューから見えない。その間に 2 番目の待機者へ渡すと、先頭の
     /// ディスパッチが失敗して再キューイングされたときに順序が崩れる。
+    /// チャネルに滞留している取得要求がある間も、その要求を追い越さないよう
+    /// Direct Handoff を行わない。
     fn can_handoff(&self) -> bool {
-        self.dispatching == 0
+        self.dispatching == 0 && self.pending_acquires == 0
     }
 
     /// 待機者をキューの末尾へ追加する。
     fn push_waiter_back(&mut self, waiter: Waiter) {
         self.waiters.push_back(waiter);
+    }
+
+    /// チャネルへ送る `acquire` の取得要求を、高速経路から見えるように計上する。
+    fn begin_pending_acquire(&mut self) {
+        self.pending_acquires += 1;
+    }
+
+    /// 処理を終えた `acquire` の取得要求を、未処理の取得要求から外す。
+    fn finish_pending_acquire(&mut self) {
+        if self.pending_acquires == 0 {
+            debug_assert!(
+                self.pending_acquires > 0,
+                "pending acquire counter underflowed"
+            );
+            tracing::error!("Connection pool pending acquire counter underflowed");
+            return;
+        }
+        self.pending_acquires -= 1;
     }
 
     /// ディスパッチに失敗した待機者をキューの先頭へ戻し、ディスパッチの計数を戻す。
@@ -1340,10 +1368,10 @@ impl Pool {
     /// 生存確認を含めて取得したい場合は [`Pool::acquire`] か、
     /// [`PoolConfig::on_acquire`] を使うこと。
     ///
-    /// 取り出した接続を [`PoolConfig::on_acquire`] が拒否した場合と、取り出した接続が
-    /// 寿命切れなどで使えなかった場合は、その接続を破棄して `None` を返す。
-    /// [`Pool::acquire`] と違い、別の接続では試し直さない。フックが返したエラーは
-    /// デバッグログにだけ残る。
+    /// [`PoolConfig::on_acquire`] が接続を拒否した場合と、取り出した接続が取得後に
+    /// 寿命切れや停止で使えなくなった場合は、その接続を破棄して `None` を返す。
+    /// アイドル接続の検査で使えない接続が見つかった場合は、別のアイドル接続を試す。
+    /// フックが返したエラーはデバッグログにだけ残る。
     pub async fn try_acquire(&self) -> Result<Option<PooledConnection>> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Error::interface("Connection pool is closed"));
@@ -1478,10 +1506,11 @@ impl Pool {
 
     /// 待機せずに完了できるアイドル接続の取得を試みる。
     ///
-    /// 待機者なし・ディスパッチなし・末尾のアイドル時間が `PING_AFTER_IDLE` 未満・
-    /// 貸出フックなしという、生存確認もフックも不要な場合だけ、末尾の 1 本を
-    /// 貸し出し対象にする。末尾の `idle_since` を同じロック区間で確認してから
-    /// 取り出すため、`PING_AFTER_IDLE` 以上の接続を生存確認せずに返すことはない。
+    /// 待機者なし・ディスパッチなし・未処理の `acquire` 要求なし・末尾のアイドル時間が
+    /// `PING_AFTER_IDLE` 未満・貸出フックなしという、生存確認もフックも不要な場合だけ、
+    /// 末尾の 1 本を貸し出し対象にする。末尾の `idle_since` を同じロック区間で
+    /// 確認してから取り出すため、`PING_AFTER_IDLE` 以上の接続を生存確認せずに
+    /// 返すことはない。
     /// 検査に失敗した接続は破棄し、`None` を返して通常のタイムアウト経路へ進む。
     fn try_acquire_without_waiting(&self) -> Option<PooledConnection> {
         if self.inner.closed.load(Ordering::Acquire) || self.inner.config.on_acquire.is_some() {
@@ -1505,11 +1534,12 @@ impl Pool {
 
     /// アイドル接続をマネージャを介さずに取得する。
     ///
-    /// 待機中の要求やマネージャが処理中の待機者がいる場合、または高速経路で
-    /// 取り出せるアイドル接続がない場合は `None` を返し、呼び出し側が
-    /// マネージャ経由の取得へフォールバックする。取り出した接続が検査に
-    /// 失敗した場合は `PoolRequest::DiscardIdle` に回して破棄し、次の健全な
-    /// 接続を試す。貸出フックの実行とその後の再検査は呼び出し側が行う。
+    /// 待機中の要求、マネージャが処理中の待機者、マネージャのチャネルに滞留している
+    /// 取得要求のいずれかがある場合、または高速経路で取り出せるアイドル接続がない場合は
+    /// `None` を返し、呼び出し側がマネージャ経由の取得へフォールバックする。
+    /// 取り出した接続が検査に失敗した場合は `PoolRequest::DiscardIdle` に回して
+    /// 破棄し、次の健全な接続を試す。貸出フックの実行とその後の再検査は
+    /// 呼び出し側が行う。
     fn try_fast_acquire(&self) -> Option<PooledConnection> {
         if self.inner.closed.load(Ordering::Acquire) {
             return None;
@@ -1660,7 +1690,11 @@ impl Pool {
             capacity_wait: Some(Arc::clone(&capacity_wait)),
             started_at: self.inner.started_at,
         };
-        self.inner
+        // マネージャが要求を待機者キューへ入れるまでの間も、高速経路が
+        // この取得要求を追い越さないように計上する。
+        self.inner.shared.lock_idle().begin_pending_acquire();
+        if self
+            .inner
             .request_tx
             .send(PoolRequest::Acquire {
                 waiter: Waiter {
@@ -1668,7 +1702,11 @@ impl Pool {
                     capacity_wait,
                 },
             })
-            .map_err(|_| Error::interface("Connection pool manager is gone"))?;
+            .is_err()
+        {
+            self.inner.shared.lock_idle().finish_pending_acquire();
+            return Err(Error::interface("Connection pool manager is gone"));
+        }
         let result = (&mut reply_rx).await;
         cancellation.capacity_wait = None;
         result.map_err(|_| Error::interface("Connection pool manager is gone"))?
@@ -2336,6 +2374,9 @@ impl PoolManager {
                     match request {
                         Some(PoolRequest::Acquire { waiter }) => {
                             self.handle_acquire(waiter);
+                            // 要求が待機者キューへ入るか、貸出または確立へ進んだ後に、
+                            // 未処理の取得要求としての計上を外す。
+                            self.shared.lock_idle().finish_pending_acquire();
                             self.maybe_replenish();
                         }
                         Some(PoolRequest::TryAcquire { reply }) => {
@@ -3280,10 +3321,13 @@ impl PoolManager {
                     self.shared.release_active();
                     self.record_closed(reason);
                 }
-                // 取得・統計・リセット・停止は停止中に再処理しない。
-                // 応答先は要求の破棄で閉じるため、呼び出し元はエラーを受け取る。
-                PoolRequest::Acquire { .. }
-                | PoolRequest::TryAcquire { .. }
+                // 取得要求は未処理の計上を外す。そのほかの取得・統計・リセット・
+                // 停止は停止中に再処理しない。応答先は要求の破棄で閉じるため、
+                // 呼び出し元はエラーを受け取る。
+                PoolRequest::Acquire { .. } => {
+                    self.shared.lock_idle().finish_pending_acquire();
+                }
+                PoolRequest::TryAcquire { .. }
                 | PoolRequest::Wake
                 | PoolRequest::Stat { .. }
                 | PoolRequest::Reset { .. }
@@ -3624,6 +3668,32 @@ mod tests {
             "処理中の待機者がいるのに高速経路を使えました"
         );
         idle.dispatching = 0;
+    }
+
+    /// チャネルへ送ったがまだ処理されていない取得要求が、高速取得と
+    /// Direct Handoff を止めることを確認する。
+    #[test]
+    fn test_pending_acquire_blocks_fast_path_and_handoff() {
+        let mut idle = IdleState::new(VecDeque::new());
+        idle.begin_pending_acquire();
+        assert!(
+            !idle.can_use_fast_path(),
+            "未処理の取得要求があるのに高速取得を行えました"
+        );
+        assert!(
+            !idle.can_handoff(),
+            "未処理の取得要求があるのに Direct Handoff を行えました"
+        );
+
+        idle.finish_pending_acquire();
+        assert!(
+            idle.can_use_fast_path(),
+            "未処理の取得要求がないのに高速取得を拒否しました"
+        );
+        assert!(
+            idle.can_handoff(),
+            "未処理の取得要求がないのに Direct Handoff を拒否しました"
+        );
     }
 
     /// 待機者を取り出してから処理を終えるまで、高速経路が止まり続けることを確認する。

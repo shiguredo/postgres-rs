@@ -4000,4 +4000,68 @@ mod stability {
             "後始末タスクが poll されないまま中断されたときに before_close が呼ばれませんでした"
         );
     }
+
+    /// マネージャのチャネルに滞留している取得要求を、後の高速取得が追い越さないことを
+    /// 確認する。
+    #[tokio::test]
+    async fn test_fast_path_does_not_overtake_pending_acquire_request() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        helpers::init_tracing();
+        let (options, _node) = helpers::build_postgres_options().await;
+        let pool = helpers::start_pool(
+            &options,
+            PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                acquire_timeout: Duration::from_secs(10),
+                // 高速返却と Direct Handoff を使う経路で順序を確かめる。
+                recycling: RecyclingMethod::Fast,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let held = pool.acquire().await.expect("接続の取得に失敗しました");
+        // 先着の取得要求を、マネージャが処理する前にチャネルへ積む。
+        let mut earlier = Box::pin(pool.acquire());
+        poll_fn(|cx| {
+            assert!(
+                earlier.as_mut().poll(cx).is_pending(),
+                "枠がないのに接続を取得できました"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        // 先着要求が未処理の間に接続を返却し、後続の取得要求を同じタスクで poll する。
+        // マネージャを poll せずに進めるため、先着要求は待機者キューに入っていない。
+        drop(held);
+        let mut later = Box::pin(pool.acquire());
+        poll_fn(|cx| {
+            assert!(
+                later.as_mut().poll(cx).is_pending(),
+                "チャネルに滞留中の取得要求を追い越して接続を取得しました"
+            );
+            Poll::Ready(())
+        })
+        .await;
+
+        // マネージャが要求を処理した後は、先着の取得要求から順に完了する。
+        let lease = tokio::time::timeout(Duration::from_secs(5), earlier)
+            .await
+            .expect("先着の取得が完了しませんでした")
+            .expect("先着の取得に失敗しました");
+        drop(lease);
+        let lease = tokio::time::timeout(Duration::from_secs(5), later)
+            .await
+            .expect("後続の取得が完了しませんでした")
+            .expect("後続の取得に失敗しました");
+        drop(lease);
+
+        pool.close_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("プールの停止に失敗しました");
+    }
 }
